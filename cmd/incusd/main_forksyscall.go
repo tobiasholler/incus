@@ -572,6 +572,41 @@ static void sched_setscheduler_emulate(void)
 		_exit(EXIT_FAILURE);
 }
 
+// Expects command line to be in the form:
+// <PID> <PidFd> <path> <uid> <gid> <fsuid> <fsgid>
+static void statfs_emulate(void)
+{
+	__do_close int pidfd = -EBADF, ns_fd = -EBADF;
+	char *target = NULL;
+	pid_t pid;
+	uid_t fsuid, uid;
+	gid_t fsgid, gid;
+	struct statfs sfs;
+
+	pid = atoi(advance_arg(true));
+	pidfd = atoi(advance_arg(true));
+	ns_fd = pidfd_nsfd(pidfd, pid);
+	if (ns_fd < 0)
+		_exit(EXIT_FAILURE);
+	target = advance_arg(true);
+	uid = atoi(advance_arg(true));
+	gid = atoi(advance_arg(true));
+	fsuid = atoi(advance_arg(true));
+	fsgid = atoi(advance_arg(true));
+
+	if (!acquire_basic_creds(pid, pidfd, ns_fd, NULL, NULL))
+		_exit(EXIT_FAILURE);
+
+	if (!acquire_final_creds(pid, uid, gid, fsuid, fsgid))
+		_exit(EXIT_FAILURE);
+
+	if (statfs(target, &sfs))
+		_exit(EXIT_FAILURE);
+
+	if (write(STDOUT_FILENO, &sfs, sizeof(sfs)) != sizeof(sfs))
+		_exit(EXIT_FAILURE);
+}
+
 void forksyscall(void)
 {
 	char *syscall = NULL;
@@ -595,6 +630,8 @@ void forksyscall(void)
 		setxattr_emulate();
 	else if (strcmp(syscall, "mount") == 0)
 		mount_emulate();
+	else if (strcmp(syscall, "statfs") == 0)
+		statfs_emulate();
 	else
 		_exit(EXIT_FAILURE);
 

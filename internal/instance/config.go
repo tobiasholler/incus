@@ -1212,6 +1212,16 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  shortdesc: Whether to handle the `setxattr` system call
 	"security.syscalls.intercept.setxattr": validate.Optional(validate.IsBool),
 
+	// gendoc:generate(entity=instance, group=security, key=security.syscalls.intercept.statfs)
+	// This system call can be used to report the btrfs quota of the root disk as the filesystem size.
+	// ---
+	//  type: bool
+	//  defaultdesc: `false`
+	//  liveupdate: no
+	//  condition: container
+	//  shortdesc: Whether to handle the `statfs` and `fstatfs` system calls
+	"security.syscalls.intercept.statfs": validate.Optional(validate.IsBool),
+
 	// gendoc:generate(entity=instance, group=security, key=security.syscalls.intercept.sysinfo)
 	// This system call can be used to get cgroup-based resource usage information.
 	// ---

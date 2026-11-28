@@ -118,6 +118,20 @@ previously allowed by the kernel.
 
 This can be enabled by setting `security.syscalls.intercept.setxattr` to `true`.
 
+### `statfs`
+
+The `statfs` and `fstatfs` system calls are used by tools like `df` to report filesystem size and free space.
+
+Btrfs doesn't take quotas into account when reporting this information, so a container using a `btrfs` storage pool
+sees the size of the whole pool rather than the `size` of its root disk.
+
+With this interception enabled, calls targeting the container's root disk report the quota as the filesystem size
+and the space left in the quota (capped by the space left in the pool) as free space.
+Other filesystems, including custom volumes and nested btrfs subvolumes, are reported unchanged.
+This only affects reporting, it doesn't change how quotas are enforced.
+
+This can be enabled by setting `security.syscalls.intercept.statfs` to `true`.
+
 ### `sysinfo`
 
 The `sysinfo` system call is used by some distributions instead of `/proc/` entries to report on resource usage.

@@ -3451,6 +3451,15 @@ This system call allows increasing process priority.
 This system call allows setting a limited subset of restricted extended attributes.
 ```
 
+```{config:option} security.syscalls.intercept.statfs instance-security
+:condition: "container"
+:defaultdesc: "`false`"
+:liveupdate: "no"
+:shortdesc: "Whether to handle the `statfs` and `fstatfs` system calls"
+:type: "bool"
+This system call can be used to report the btrfs quota of the root disk as the filesystem size.
+```
+
 ```{config:option} security.syscalls.intercept.sysinfo instance-security
 :condition: "container"
 :defaultdesc: "`false`"

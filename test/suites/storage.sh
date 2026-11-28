@@ -823,6 +823,11 @@ test_storage() {
     rootMaxKiB2="850000"
 
     if [ "$incus_backend" != "dir" ]; then
+        # BTRFS quotas are only visible to df through statfs interception.
+        if [ "$incus_backend" = "btrfs" ]; then
+            incus profile set default security.syscalls.intercept.statfs=true
+        fi
+
         incus launch testimage quota1
         rootOrigSizeKiB=$(incus exec quota1 -- df -P / | tail -n1 | awk '{print $2}')
         rootOrigMinSizeKiB=$((rootOrigSizeKiB - 2000))
@@ -832,13 +837,10 @@ test_storage() {
         incus stop -f quota1
         incus start quota1
 
-        # BTRFS quota isn't accessible with the df tool.
-        if [ "$incus_backend" != "btrfs" ]; then
-            rootSizeKiB=$(incus exec quota1 -- df -P / | tail -n1 | awk '{print $2}')
-            if [ "$rootSizeKiB" -gt "$rootMaxKiB1" ] || [ "$rootSizeKiB" -lt "$rootMinKiB1" ]; then
-                echo "root size not within quota range"
-                false
-            fi
+        rootSizeKiB=$(incus exec quota1 -- df -P / | tail -n1 | awk '{print $2}')
+        if [ "$rootSizeKiB" -gt "$rootMaxKiB1" ] || [ "$rootSizeKiB" -lt "$rootMinKiB1" ]; then
+            echo "root size not within quota range"
+            false
         fi
 
         incus launch testimage quota2
@@ -855,12 +857,10 @@ test_storage() {
 
         incus stop -f quota2
         incus start quota2
-        if [ "$incus_backend" != "btrfs" ]; then
-            rootSizeKiB=$(incus exec quota2 -- df -P / | tail -n1 | awk '{print $2}')
-            if [ "$rootSizeKiB" -gt "$rootMaxKiB2" ] || [ "$rootSizeKiB" -lt "$rootMinKiB2" ]; then
-                echo "root size not within quota range"
-                false
-            fi
+        rootSizeKiB=$(incus exec quota2 -- df -P / | tail -n1 | awk '{print $2}')
+        if [ "$rootSizeKiB" -gt "$rootMaxKiB2" ] || [ "$rootSizeKiB" -lt "$rootMinKiB2" ]; then
+            echo "root size not within quota range"
+            false
         fi
 
         incus stop -f quota3
@@ -896,6 +896,10 @@ test_storage() {
         incus delete -f quota1
         incus delete -f quota2
         incus delete -f quota3
+
+        if [ "$incus_backend" = "btrfs" ]; then
+            incus profile unset default security.syscalls.intercept.statfs
+        fi
     fi
 
     if [ "${incus_backend}" = "btrfs" ]; then

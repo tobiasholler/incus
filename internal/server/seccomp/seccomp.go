@@ -99,6 +99,8 @@ struct incus_seccomp_data_arch {
 	int nr_bpf;
 	int nr_sched_setscheduler;
 	int nr_sysinfo;
+	int nr_statfs;
+	int nr_fstatfs;
 };
 
 #define INCUS_SECCOMP_NOTIFY_MKNOD    0
@@ -108,69 +110,71 @@ struct incus_seccomp_data_arch {
 #define INCUS_SECCOMP_NOTIFY_BPF 4
 #define INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER 5
 #define INCUS_SECCOMP_NOTIFY_SYSINFO 6
+#define INCUS_SECCOMP_NOTIFY_STATFS 7
+#define INCUS_SECCOMP_NOTIFY_FSTATFS 8
 
 // ordered by likelihood of usage...
 static const struct incus_seccomp_data_arch seccomp_notify_syscall_table[] = {
-	{ -1, INCUS_SECCOMP_NOTIFY_MKNOD, INCUS_SECCOMP_NOTIFY_MKNODAT, INCUS_SECCOMP_NOTIFY_SETXATTR, INCUS_SECCOMP_NOTIFY_MOUNT, INCUS_SECCOMP_NOTIFY_BPF, INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER, INCUS_SECCOMP_NOTIFY_SYSINFO},
+	{ -1, INCUS_SECCOMP_NOTIFY_MKNOD, INCUS_SECCOMP_NOTIFY_MKNODAT, INCUS_SECCOMP_NOTIFY_SETXATTR, INCUS_SECCOMP_NOTIFY_MOUNT, INCUS_SECCOMP_NOTIFY_BPF, INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER, INCUS_SECCOMP_NOTIFY_SYSINFO, INCUS_SECCOMP_NOTIFY_STATFS, INCUS_SECCOMP_NOTIFY_FSTATFS },
 #ifdef AUDIT_ARCH_X86_64
-	{ AUDIT_ARCH_X86_64,      133, 259, 188, 165, 321, 144, 99 },
+	{ AUDIT_ARCH_X86_64,      133, 259, 188, 165, 321, 144,  99,  137,  138 },
 #endif
 #ifdef AUDIT_ARCH_I386
-	{ AUDIT_ARCH_I386,         14, 297, 226,  21, 357, 156, 116 },
+	{ AUDIT_ARCH_I386,         14, 297, 226,  21, 357, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_AARCH64
-	{ AUDIT_ARCH_AARCH64,      -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_AARCH64,      -1,  33,   5,  40, 280, 119, 179,   43,   44 },
 #endif
 #ifdef AUDIT_ARCH_ARM
-	{ AUDIT_ARCH_ARM,          14, 324, 226,  21, 386, 156, 116 },
+	{ AUDIT_ARCH_ARM,          14, 324, 226,  21, 386, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_ARMEB
-	{ AUDIT_ARCH_ARMEB,        14, 324, 226,  21, 386, 156, 116 },
+	{ AUDIT_ARCH_ARMEB,        14, 324, 226,  21, 386, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_S390
-	{ AUDIT_ARCH_S390,         14, 290, 224,  21, 351, 156, 116 },
+	{ AUDIT_ARCH_S390,         14, 290, 224,  21, 351, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_S390X
-	{ AUDIT_ARCH_S390X,        14, 290, 224,  21, 351, 156, 116 },
+	{ AUDIT_ARCH_S390X,        14, 290, 224,  21, 351, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_PPC
-	{ AUDIT_ARCH_PPC,          14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC,          14, 288, 209,  21, 361, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_PPC64
-	{ AUDIT_ARCH_PPC64,        14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC64,        14, 288, 209,  21, 361, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_PPC64LE
-	{ AUDIT_ARCH_PPC64LE,      14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC64LE,      14, 288, 209,  21, 361, 156, 116,   99,  100 },
 #endif
 #ifdef AUDIT_ARCH_RISCV64
-	{ AUDIT_ARCH_RISCV64,      -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_RISCV64,      -1,  33,   5,  40, 280, 119, 179,   43,   44 },
 #endif
 #ifdef AUDIT_ARCH_SPARC
-	{ AUDIT_ARCH_SPARC,        14, 286, 169, 167, 349, 243, 214 },
+	{ AUDIT_ARCH_SPARC,        14, 286, 169, 167, 349, 243, 214,  157,  158 },
 #endif
 #ifdef AUDIT_ARCH_SPARC64
-	{ AUDIT_ARCH_SPARC64,      14, 286, 169, 167, 349, 243, 214 },
+	{ AUDIT_ARCH_SPARC64,      14, 286, 169, 167, 349, 243, 214,  157,  158 },
 #endif
 #ifdef AUDIT_ARCH_MIPS
-	{ AUDIT_ARCH_MIPS,         14, 290, 224,  21,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPS,         14, 290, 224,  21,  -1, 141, 4116, 4099, 4100 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL
-	{ AUDIT_ARCH_MIPSEL,       14, 290, 224,  21,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPSEL,       14, 290, 224,  21,  -1, 141, 4116, 4099, 4100 },
 #endif
 #ifdef AUDIT_ARCH_MIPS64
-	{ AUDIT_ARCH_MIPS64,      131, 249, 180, 160,  -1, 141, 5097 },
+	{ AUDIT_ARCH_MIPS64,      131, 249, 180, 160,  -1, 141, 5097, 5134, 5135 },
 #endif
 #ifdef AUDIT_ARCH_MIPS64N32
-	{ AUDIT_ARCH_MIPS64N32,   131, 253, 180, 160,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPS64N32,   131, 253, 180, 160,  -1, 141, 4116, 6134, 6135 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL64
-	{ AUDIT_ARCH_MIPSEL64,    131, 249, 180, 160,  -1, 141, 5097 },
+	{ AUDIT_ARCH_MIPSEL64,    131, 249, 180, 160,  -1, 141, 5097, 5134, 5135 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL64N32
-	{ AUDIT_ARCH_MIPSEL64N32, 131, 253, 180, 160,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPSEL64N32, 131, 253, 180, 160,  -1, 141, 4116, 6134, 6135 },
 #endif
 #ifdef AUDIT_ARCH_LOONGARCH64
-	{ AUDIT_ARCH_LOONGARCH64, -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_LOONGARCH64, -1,  33,   5,  40, 280, 119, 179,   43,   44 },
 #endif
 };
 
@@ -210,6 +214,12 @@ static int seccomp_notify_get_syscall(struct seccomp_notif *req,
 
 		if (entry->nr_sysinfo == req->data.nr)
 			return INCUS_SECCOMP_NOTIFY_SYSINFO;
+
+		if (entry->nr_statfs == req->data.nr)
+			return INCUS_SECCOMP_NOTIFY_STATFS;
+
+		if (entry->nr_fstatfs == req->data.nr)
+			return INCUS_SECCOMP_NOTIFY_FSTATFS;
 
 		break;
 	}
@@ -501,6 +511,8 @@ const (
 	incusSeccompNotifyBpf               = C.INCUS_SECCOMP_NOTIFY_BPF
 	incusSeccompNotifySchedSetscheduler = C.INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER
 	incusSeccompNotifySysinfo           = C.INCUS_SECCOMP_NOTIFY_SYSINFO
+	incusSeccompNotifyStatfs            = C.INCUS_SECCOMP_NOTIFY_STATFS
+	incusSeccompNotifyFstatfs           = C.INCUS_SECCOMP_NOTIFY_FSTATFS
 )
 
 const seccompHeader = `2
@@ -535,6 +547,10 @@ const seccompNotifySchedSetscheduler = `sched_setscheduler notify
 `
 
 const seccompNotifySysinfo = `sysinfo notify
+`
+
+const seccompNotifyStatfs = `statfs notify
+fstatfs notify
 `
 
 const seccompBlockNewMountAPI = `fsopen errno 38
@@ -669,6 +685,7 @@ func InstanceNeedsPolicy(c Instance) bool {
 		"security.syscalls.intercept.sched_setscheduler",
 		"security.syscalls.intercept.setxattr",
 		"security.syscalls.intercept.sysinfo",
+		"security.syscalls.intercept.statfs",
 		"security.syscalls.intercept.mount",
 		"security.syscalls.intercept.bpf",
 	}
@@ -711,6 +728,7 @@ func InstanceNeedsIntercept(s *state.State, c Instance) (bool, error) {
 		"security.syscalls.intercept.sched_setscheduler",
 		"security.syscalls.intercept.setxattr",
 		"security.syscalls.intercept.sysinfo",
+		"security.syscalls.intercept.statfs",
 		"security.syscalls.intercept.mount",
 		"security.syscalls.intercept.bpf",
 	}
@@ -801,6 +819,10 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 		if util.IsTrue(config["security.syscalls.intercept.sysinfo"]) {
 			policy += seccompNotifySysinfo
+		}
+
+		if util.IsTrue(config["security.syscalls.intercept.statfs"]) {
+			policy += seccompNotifyStatfs
 		}
 
 		if util.IsTrue(config["security.syscalls.intercept.mount"]) {
@@ -1873,6 +1895,176 @@ func (srv *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	return 0
 }
 
+// HandleStatfsSyscall handles statfs and fstatfs syscalls, reporting the btrfs quota of the instance root volume.
+func (srv *Server) HandleStatfsSyscall(c Instance, siov *Iovec, isFd bool) int {
+	ctx := logger.Ctx{
+		"container":             c.Name(),
+		"project":               c.Project().Name,
+		"syscall_number":        siov.req.data.nr,
+		"audit_architecture":    siov.req.data.arch,
+		"seccomp_notify_id":     siov.req.id,
+		"seccomp_notify_flags":  siov.req.flags,
+		"seccomp_notify_pid":    siov.req.pid,
+		"seccomp_notify_fd":     siov.notifyFd,
+		"seccomp_notify_mem_fd": siov.memFd,
+	}
+
+	defer logger.Debug("Handling statfs syscall", ctx)
+
+	// Any failure lets the kernel handle the syscall, preserving native results and errors.
+	cont := func(reason string, err error) int {
+		ctx["syscall_continue"] = "true"
+		ctx["syscall_handler_reason"] = reason
+		if err != nil {
+			ctx["err"] = err.Error()
+		}
+
+		C.seccomp_notify_update_response(siov.resp, 0, C.uint32_t(seccompUserNotifFlagContinue))
+		return 0
+	}
+
+	// Only 64-bit callers share the host struct statfs layout.
+	arch := siov.req.data.arch
+	if arch&0x80000000 == 0 || arch == C.AUDIT_ARCH_MIPS64N32 || arch == C.AUDIT_ARCH_MIPSEL64N32 {
+		return cont("Compat architecture", nil)
+	}
+
+	pid := int(siov.req.pid)
+	pidFdNr, pidFd, err := MakePidFd(pid)
+	if err != nil {
+		return cont("Failed to open pidfd", err)
+	}
+
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
+
+	var st unix.Statfs_t
+	stBytes := (*[unsafe.Sizeof(st)]byte)(unsafe.Pointer(&st))[:]
+
+	if isFd {
+		fd, err := unix.PidfdGetfd(int(pidFd.Fd()), int(int32(siov.req.data.args[0])), 0)
+		if err != nil {
+			return cont("Failed to get file descriptor", err)
+		}
+
+		err = unix.Fstatfs(fd, &st)
+		_ = unix.Close(fd)
+		if err != nil {
+			return cont("Failed to fstatfs", err)
+		}
+	} else {
+		cBuf := [unix.PathMax + 1]C.char{}
+		_, err = C.pread(C.int(siov.memFd), unsafe.Pointer(&cBuf[0]), C.size_t(unix.PathMax), C.off_t(siov.req.data.args[0]))
+		if err != nil {
+			return cont("Failed to read path", err)
+		}
+
+		uid, gid, fsuid, fsgid, err := TaskIDs(pid)
+		if err != nil {
+			return cont("Failed to get task IDs", err)
+		}
+
+		// Resolve the path with the caller's root, cwd, mount namespace and credentials.
+		stdout, _, err := subprocess.RunCommandSplit(
+			context.TODO(),
+			nil,
+			[]*os.File{pidFd},
+			localUtil.GetExecPath(),
+			"forksyscall",
+			"statfs",
+			fmt.Sprintf("%d", pid),
+			fmt.Sprintf("%d", pidFdNr),
+			C.GoString(&cBuf[0]),
+			fmt.Sprintf("%d", uid),
+			fmt.Sprintf("%d", gid),
+			fmt.Sprintf("%d", fsuid),
+			fmt.Sprintf("%d", fsgid),
+		)
+		if err != nil || len(stdout) != len(stBytes) {
+			return cont("Failed to statfs", err)
+		}
+
+		copy(stBytes, stdout)
+	}
+
+	if st.Type != unix.BTRFS_SUPER_MAGIC {
+		return cont("Not on btrfs", nil)
+	}
+
+	rootFd, err := unix.Open(c.RootfsPath(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return cont("Failed to open instance rootfs", err)
+	}
+
+	defer func() { _ = unix.Close(rootFd) }()
+
+	var rootSt unix.Statfs_t
+	err = unix.Fstatfs(rootFd, &rootSt)
+	if err != nil {
+		return cont("Failed to statfs instance rootfs", err)
+	}
+
+	// On btrfs the fsid is derived from the subvolume, so this only matches the root volume itself.
+	if st.Fsid != rootSt.Fsid {
+		return cont("Not on the instance root volume", nil)
+	}
+
+	fsUUID, subvolID, err := linux.BtrfsSubvolume(rootFd)
+	if err != nil {
+		return cont("Failed to get btrfs subvolume", err)
+	}
+
+	qgroupPath := fmt.Sprintf("/sys/fs/btrfs/%s/qgroups/0_%d", fsUUID, subvolID)
+
+	limit, err := readUint64File(filepath.Join(qgroupPath, "max_referenced"))
+	if err != nil {
+		return cont("Failed to get qgroup limit", err)
+	}
+
+	if limit == 0 {
+		return cont("No quota", nil)
+	}
+
+	used, err := readUint64File(filepath.Join(qgroupPath, "referenced"))
+	if err != nil {
+		return cont("Failed to get qgroup usage", err)
+	}
+
+	statfsApplyQuota(&st, limit, used)
+
+	_, err = unix.Pwrite(siov.memFd, stBytes, int64(siov.req.data.args[1]))
+	if err != nil {
+		return cont("Failed to write statfs", err)
+	}
+
+	return 0
+}
+
+// statfsApplyQuota rewrites the capacity fields of a statfs result to reflect a quota.
+func statfsApplyQuota(st *unix.Statfs_t, limit uint64, used uint64) {
+	bsize := uint64(st.Frsize)
+	if bsize == 0 {
+		return
+	}
+
+	var free uint64
+	if limit > used {
+		free = (limit - used) / bsize
+	}
+
+	st.Blocks = limit / bsize
+	st.Bfree = min(st.Bfree, free)
+	st.Bavail = min(st.Bavail, free)
+}
+
+func readUint64File(path string) (uint64, error) {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
+	}
+
+	return strconv.ParseUint(strings.TrimSpace(string(content)), 10, 64)
+}
+
 // MountArgs arguments for mount.
 type MountArgs struct {
 	source    string
@@ -2318,6 +2510,10 @@ func (srv *Server) handleSyscall(c Instance, siov *Iovec) int {
 		return srv.HandleSchedSetschedulerSyscall(c, siov)
 	case incusSeccompNotifySysinfo:
 		return srv.HandleSysinfoSyscall(c, siov)
+	case incusSeccompNotifyStatfs:
+		return srv.HandleStatfsSyscall(c, siov, false)
+	case incusSeccompNotifyFstatfs:
+		return srv.HandleStatfsSyscall(c, siov, true)
 	}
 
 	return int(-C.EINVAL)

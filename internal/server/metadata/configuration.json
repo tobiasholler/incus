@@ -3803,6 +3803,16 @@
 						}
 					},
 					{
+						"security.syscalls.intercept.statfs": {
+							"condition": "container",
+							"defaultdesc": "`false`",
+							"liveupdate": "no",
+							"longdesc": "This system call can be used to report the btrfs quota of the root disk as the filesystem size.",
+							"shortdesc": "Whether to handle the `statfs` and `fstatfs` system calls",
+							"type": "bool"
+						}
+					},
+					{
 						"security.syscalls.intercept.sysinfo": {
 							"condition": "container",
 							"defaultdesc": "`false`",

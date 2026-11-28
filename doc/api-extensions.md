@@ -3673,3 +3673,7 @@ The backup source is described by `source.backup`, with `type` set to `url` and 
 This is exposed as `incus storage volume import-url`.
 
 This also adds the `restricted.backups.servers` project option, the list of servers a restricted project may import backups from.
+
+## `container_syscall_intercept_statfs`
+
+Adds `security.syscalls.intercept.statfs` to have `statfs` and `fstatfs` report the btrfs quota of the container's root disk as the filesystem size.
