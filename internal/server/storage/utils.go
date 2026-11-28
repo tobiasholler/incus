@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 	"github.com/lxc/incus/v6/shared/archive"
 	"github.com/lxc/incus/v6/shared/ioprogress"
 	"github.com/lxc/incus/v6/shared/logger"
+	"github.com/lxc/incus/v6/shared/units"
 	"github.com/lxc/incus/v6/shared/util"
 	"github.com/lxc/incus/v6/shared/validate"
 )
@@ -274,10 +277,12 @@ func VolumeDBCreate(pool Pool, projectName string, volumeName string, volumeDesc
 	// Set source indicator.
 	vol.SetHasSource(hasSource)
 
-	// Fill default config.
-	err = pool.Driver().FillVolumeConfig(vol)
-	if err != nil {
-		return err
+	// For new volumes, fill default config.
+	if !snapshot {
+		err = pool.Driver().FillVolumeConfig(vol)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Validate config.
@@ -493,7 +498,7 @@ func poolAndVolumeCommonRules(vol *drivers.Volume) map[string]func(string) error
 			return err
 		},
 		"snapshots.schedule": validate.Optional(validate.IsCron([]string{"@hourly", "@daily", "@midnight", "@weekly", "@monthly", "@annually", "@yearly"})),
-		"snapshots.pattern":  validate.IsAny,
+		"snapshots.pattern":  internalInstance.IsSnapshotPattern,
 	}
 
 	// Options relevant for custom filesystem volumes.
@@ -502,7 +507,15 @@ func poolAndVolumeCommonRules(vol *drivers.Volume) map[string]func(string) error
 		rules["security.unmapped"] = validate.Optional(validate.IsBool)
 		rules["initial.uid"] = validate.Optional(validate.IsInt64)
 		rules["initial.gid"] = validate.Optional(validate.IsInt64)
-		rules["initial.mode"] = validate.Optional(validate.IsInt64)
+		rules["initial.mode"] = validate.Optional(func(value string) error {
+			// Parsed as octal when the mount path is created, so reject what that would reject.
+			_, err := strconv.ParseUint(value, 8, 12)
+			if err != nil {
+				return fmt.Errorf("Invalid initial.mode: %w", err)
+			}
+
+			return nil
+		})
 	}
 
 	// security.shared is only relevant for custom block volumes.
@@ -560,6 +573,72 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 	return rules
 }
 
+// ImageVirtualSize returns the virtual size of a qcow2 image file.
+func ImageVirtualSize(sysOS *sys.OS, imgPath string) (int64, error) {
+	// Force the qcow2 format rather than trusting qemu-img's detection and cap its CPU time and
+	// address space, as the image may be malicious.
+	cmd := []string{"prlimit", "--cpu=2", "--as=1073741824", "qemu-img", "info", "-f", "qcow2", "--output=json", imgPath}
+	imgJSON, err := apparmor.QemuImg(sysOS, cmd, imgPath, "", nil)
+	if err != nil {
+		return -1, fmt.Errorf("Failed reading image info %q: %w", imgPath, err)
+	}
+
+	imgInfo := struct {
+		Format      string `json:"format"`
+		VirtualSize int64  `json:"virtual-size"`
+	}{}
+
+	err = json.Unmarshal([]byte(imgJSON), &imgInfo)
+	if err != nil {
+		return -1, fmt.Errorf("Failed unmarshalling image info %q: %w (%q)", imgPath, err, imgJSON)
+	}
+
+	// Belt and braces qcow2 check.
+	if imgInfo.Format != drivers.BlockVolumeTypeQcow2 {
+		return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
+	}
+
+	return imgInfo.VirtualSize, nil
+}
+
+// tarballContentSize returns the total size of the entries in a possibly compressed tarball, giving up past maxSize.
+func tarballContentSize(path string, outputPath string, maxSize int64) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return -1, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	_, _, unpacker, err := archive.DetectCompressionFile(f)
+	if err != nil {
+		return -1, err
+	}
+
+	tr, cancelFunc, err := archive.CompressedTarReader(context.Background(), f, unpacker, outputPath, maxSize)
+	if err != nil {
+		return -1, err
+	}
+
+	defer cancelFunc()
+
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			return -1, err
+		}
+
+		total += hdr.Size
+	}
+
+	return total, nil
+}
+
 // ImageUnpack unpacks a filesystem image into the destination path.
 // There are several formats that images can come in:
 // Container Format A: Separate metadata tarball and root squashfs file.
@@ -572,7 +651,7 @@ func validateVolumeCommonRules(vol drivers.Volume) map[string]func(string) error
 // VM Format A: Separate metadata tarball and root qcow2 file.
 //   - Unpack metadata tarball into mountPath.
 //   - Check rootBlockPath is a file and convert qcow2 file into raw format in rootBlockPath.
-func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sysOS *sys.OS, allowUnsafeResize bool, tracker *ioprogress.ProgressTracker) (int64, error) {
+func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sysOS *sys.OS, allowUnsafeResize bool, targetIsZero bool, tracker *ioprogress.ProgressTracker, targetFormat string) (int64, error) {
 	l := logger.Log.AddContext(logger.Ctx{"imageFile": imageFile, "volName": vol.Name()})
 	l.Info("Image unpack started")
 	defer l.Info("Image unpack stopped")
@@ -600,8 +679,24 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			return -1, err
 		}
 
+		// Reject a rootfs symlink which could redirect writes to the host filesystem.
+		rootfsInfo, err := os.Lstat(rootfsPath)
+		if err == nil && !rootfsInfo.IsDir() {
+			return -1, fmt.Errorf("Image rootfs isn't a regular directory: %s", imageFile)
+		}
+
 		// Check for separate root file.
 		if util.PathExists(imageRootfsFile) {
+			// Reject rootfs content from the metadata tarball, which could redirect the rootfs unpack.
+			entries, err := os.ReadDir(rootfsPath)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return -1, err
+			}
+
+			if len(entries) > 0 {
+				return -1, fmt.Errorf("Image metadata tarball contains rootfs content: %s", imageFile)
+			}
+
 			err = os.MkdirAll(rootfsPath, 0o755)
 			if err != nil {
 				return -1, errors.New("Error creating rootfs directory")
@@ -614,8 +709,16 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		// Check that the container image unpack has resulted in a rootfs dir.
-		if !util.PathExists(rootfsPath) {
+		rootfsInfo, err = os.Lstat(rootfsPath)
+		if err != nil || !rootfsInfo.IsDir() {
 			return -1, fmt.Errorf("Image is missing a rootfs: %s", imageFile)
+		}
+
+		// The image's "./" entry can change the owner of the volume's top directory; put it back so
+		// the instance directory stays root-owned and its setuid files aren't reachable by its owner.
+		err = os.Chown(destPath, 0, 0)
+		if err != nil {
+			return -1, err
 		}
 
 		// Done with this.
@@ -637,7 +740,40 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 	// convertBlockImage converts the qcow2 block image file into a raw block device. If needed it will attempt
 	// to enlarge the destination volume to accommodate the unpacked qcow2 image file.
+	// checkBlockImage refuses a root disk that qemu-img could follow to another file.
+	checkBlockImage := func(imgPath string) error {
+		// Reject a root disk symlink, which could point qemu-img at a host file.
+		imgStat, err := os.Lstat(imgPath)
+		if err != nil {
+			return err
+		}
+
+		if !imgStat.Mode().IsRegular() {
+			return fmt.Errorf("Image root disk isn't a regular file: %s", imageFile)
+		}
+
+		// The image must be self-contained, as qemu-img opens any backing or external data file it refers to.
+		standalone, err := drivers.Qcow2IsStandalone(imgPath)
+		if err != nil {
+			return fmt.Errorf("Failed reading image header %q: %w", imgPath, err)
+		}
+
+		if !standalone {
+			return errors.New("Image refers to a backing file or to an external data file")
+		}
+
+		return nil
+	}
+
 	convertBlockImage := func(v drivers.Volume, imgPath string, dstPath string, tracker *ioprogress.ProgressTracker) (int64, error) {
+		// The metadata stream may have replaced the block file inside the volume with a symlink.
+		if strings.HasPrefix(dstPath, internalUtil.AddSlash(destPath)) {
+			fi, err := os.Lstat(dstPath)
+			if err == nil && !fi.Mode().IsRegular() {
+				return -1, fmt.Errorf("Block volume file %q isn't a regular file", dstPath)
+			}
+		}
+
 		// Get info about qcow2 file. Force input format to qcow2 so we don't rely on qemu-img's detection
 		// logic as that has been known to have vulnerabilities and we only support qcow2 images anyway.
 		// Use prlimit because qemu-img can consume considerable RAM & CPU time if fed a maliciously
@@ -660,7 +796,7 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		// Belt and braces qcow2 check.
-		if imgInfo.Format != "qcow2" {
+		if imgInfo.Format != drivers.BlockVolumeTypeQcow2 {
 			return -1, fmt.Errorf("Unexpected image format %q", imgInfo.Format)
 		}
 
@@ -695,6 +831,44 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			}
 		}
 
+		if targetFormat == drivers.BlockVolumeTypeQcow2 {
+			l.Debug("Writing qcow2 image to disk", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath})
+
+			// Attempt to deref all paths.
+			imgFullPath, err := filepath.EvalSymlinks(imgPath)
+			if err == nil {
+				imgPath = imgFullPath
+			}
+
+			if dstPath != "" {
+				dstFullPath, err := filepath.EvalSymlinks(dstPath)
+				if err == nil {
+					dstPath = dstFullPath
+				}
+			}
+
+			from, err := os.OpenFile(imgPath, unix.O_RDONLY, 0)
+			if err != nil {
+				return -1, err
+			}
+
+			defer from.Close()
+
+			to, err := os.OpenFile(dstPath, unix.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0)
+			if err != nil {
+				return -1, err
+			}
+
+			defer to.Close()
+
+			_, err = io.Copy(to, from)
+			if err != nil {
+				return -1, err
+			}
+
+			return imgInfo.VirtualSize, nil
+		}
+
 		// Convert the qcow2 format to a raw block device.
 		l.Debug("Converting qcow2 image to raw disk", logger.Ctx{"imgPath": imgPath, "dstPath": dstPath})
 
@@ -721,8 +895,10 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 			// Parallel unpacking.
 			cmd = append(cmd, "-W")
 
-			// Our block devices are clean, so skip zeroes.
-			cmd = append(cmd, "-n", "--target-is-zero")
+			if targetIsZero {
+				// Our block devices are clean, so skip zeroes.
+				cmd = append(cmd, "-n", "--target-is-zero")
+			}
 		}
 
 		cmd = append(cmd, imgPath, dstPath)
@@ -745,6 +921,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		}
 
 		// Convert the qcow2 format to a raw block device.
+		err = checkBlockImage(imageRootfsFile)
+		if err != nil {
+			return -1, err
+		}
+
 		imgSize, err = convertBlockImage(vol, imageRootfsFile, destBlockFile, tracker)
 		if err != nil {
 			return -1, err
@@ -758,6 +939,23 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 
 		defer func() { _ = os.RemoveAll(tempDir) }()
 
+		// Only the compressed image was held to the project's budget, bound what gets unpacked.
+		if vol.ExpandedConfig("size") != "" {
+			sizeBytes, err := units.ParseByteSizeString(vol.ExpandedConfig("size"))
+			if err != nil {
+				return -1, err
+			}
+
+			contentSize, err := tarballContentSize(imageFile, tempDir, sizeBytes+(4*1024*1024))
+			if err != nil {
+				return -1, err
+			}
+
+			if sizeBytes > 0 && contentSize > sizeBytes+(4*1024*1024) {
+				return -1, fmt.Errorf("Image content size (%d) exceeds the volume size (%d)", contentSize, sizeBytes)
+			}
+		}
+
 		// Unpack the whole image.
 		err = archive.Unpack(imageFile, tempDir, vol.IsBlockBacked(), maxMemory, tracker)
 		if err != nil {
@@ -767,6 +965,11 @@ func ImageUnpack(imageFile string, vol drivers.Volume, destBlockFile string, sys
 		imgPath := filepath.Join(tempDir, "rootfs.img")
 
 		// Convert the qcow2 format to a raw block device.
+		err = checkBlockImage(imgPath)
+		if err != nil {
+			return -1, err
+		}
+
 		imgSize, err = convertBlockImage(vol, imgPath, destBlockFile, tracker)
 		if err != nil {
 			return -1, err
@@ -1182,8 +1385,13 @@ func CalculateVolumeSnapshotSize(projectName string, pool Pool, contentType driv
 		fullSnapVolName = project.Instance(projectName, snapVolumeName)
 	}
 
-	snapVol := pool.GetVolume(volumeType, contentType, fullSnapVolName, nil)
-	err := snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
+	dbSnapVol, err := VolumeDBGet(pool, projectName, snapVolumeName, volumeType)
+	if err != nil {
+		return 0, err
+	}
+
+	snapVol := pool.GetVolume(volumeType, contentType, fullSnapVolName, dbSnapVol.Config)
+	err = snapVol.MountTask(func(mountPath string, op *operations.Operation) error {
 		poolBackend, ok := pool.(*backend)
 		if !ok {
 			return errors.New("Pool is not a backend")
@@ -1224,4 +1432,33 @@ func VolumeSnapshotsToMigrationSnapshots(snapshots []*api.StorageVolumeSnapshot,
 	}
 
 	return migrationSnapshots, nil
+}
+
+// ProjectVolume returns a project scoped volume identifier.
+// It applies the appropriate '<project>_' prefix based on the volume type.
+func ProjectVolume(projectName string, volName string, volType drivers.VolumeType) string {
+	if volType == drivers.VolumeTypeContainer || volType == drivers.VolumeTypeVM {
+		return project.Instance(projectName, volName)
+	}
+
+	return project.StorageVolume(projectName, volName)
+}
+
+// DisallowedStorageConfigForCreation returns a list of keys that cannot be specified
+// during pool creation.
+func DisallowedStorageConfigForCreation(driverName string) []string {
+	if driverName == "lvmcluster" {
+		return []string{"size"}
+	}
+
+	return []string{}
+}
+
+// ClusterWideStorageConfig returns a list of keys that are cluster wide.
+func ClusterWideStorageConfig(driverName string) []string {
+	if driverName == "lvmcluster" {
+		return []string{"size"}
+	}
+
+	return []string{}
 }

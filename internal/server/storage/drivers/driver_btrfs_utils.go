@@ -22,6 +22,7 @@ import (
 
 	"github.com/lxc/incus/v6/internal/linux"
 	"github.com/lxc/incus/v6/internal/server/backup"
+	localUtil "github.com/lxc/incus/v6/internal/server/util"
 	"github.com/lxc/incus/v6/shared/api"
 	"github.com/lxc/incus/v6/shared/ioprogress"
 	"github.com/lxc/incus/v6/shared/logger"
@@ -527,6 +528,49 @@ type BTRFSMetaDataHeader struct {
 	Subvolumes []BTRFSSubVolume `json:"subvolumes" yaml:"subvolumes"` // Sub volumes inside the volume (including the top level ones).
 }
 
+// validate ensures every subvolume path stays within the volume once joined to its mount path.
+// It must be called on any header decoded from untrusted input (backup tarballs, migration wire).
+func (h *BTRFSMetaDataHeader) validate() error {
+	for _, subVol := range h.Subvolumes {
+		rel := strings.TrimPrefix(subVol.Path, string(filepath.Separator))
+		if rel != "" && !filepath.IsLocal(rel) {
+			return fmt.Errorf("Invalid subvolume path %q", subVol.Path)
+		}
+	}
+
+	return nil
+}
+
+// subvolumePath returns the location of a subvolume within a volume, refusing symlinks leading outside of it.
+func (d *btrfs) subvolumePath(volPath string, subVolPath string) (string, error) {
+	rel := strings.TrimPrefix(filepath.Clean(subVolPath), string(filepath.Separator))
+	if rel == "" || rel == "." {
+		return volPath, nil
+	}
+
+	root, err := os.OpenRoot(volPath)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() { _ = root.Close() }()
+
+	parent, err := root.Open(filepath.Dir(rel))
+	if err != nil {
+		return "", fmt.Errorf("Invalid subvolume path %q: %w", subVolPath, err)
+	}
+
+	defer func() { _ = parent.Close() }()
+
+	// Get the symlink-free path of the parent directory.
+	parentPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", parent.Fd()))
+	if err != nil {
+		return "", err
+	}
+
+	return filepath.Join(parentPath, filepath.Base(rel)), nil
+}
+
 // restorationHeader scans the volume and any specified snapshots, returning a header containing subvolume metadata
 // for use in restoring a volume and its snapshots onto another system. The metadata returned represents how the
 // subvolumes should be restored, not necessarily how they are on disk now. Most of the time this is the same,
@@ -574,7 +618,7 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, mountPath string) (*B
 	header := BTRFSMetaDataHeader{}
 
 	// Extract.
-	tr, cancelFunc, err := backup.TarReader(r, d.state.OS, mountPath)
+	tr, cancelFunc, err := backup.TarReader(r, d.state.OS, mountPath, -1)
 	if err != nil {
 		return nil, err
 	}
@@ -592,9 +636,14 @@ func (d *btrfs) loadOptimizedBackupHeader(r io.ReadSeeker, mountPath string) (*B
 		}
 
 		if hdr.Name == "backup/optimized_header.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&header)
+			err = yaml.NewDecoder(localUtil.MaxBytesReader(tr, 1024*1024)).Decode(&header)
 			if err != nil {
 				return nil, fmt.Errorf("Error parsing optimized backup header file: %w", err)
+			}
+
+			err = header.validate()
+			if err != nil {
+				return nil, err
 			}
 
 			cancelFunc()
@@ -621,7 +670,8 @@ func (d *btrfs) receiveSubVolume(r io.Reader, receivePath string, tracker *iopro
 		}
 	}
 
-	err = subprocess.RunCommandWithFds(context.TODO(), stdin, nil, "btrfs", "receive", "-e", receivePath)
+	// Confine the receiver to the target so the stream can't redirect writes outside of it.
+	err = subprocess.RunCommandWithFds(context.TODO(), stdin, nil, "btrfs", "receive", "--chroot", "-e", receivePath)
 	if err != nil {
 		return "", err
 	}

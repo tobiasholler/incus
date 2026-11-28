@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -238,6 +239,9 @@ func incusDownloadImage(fingerprint string, uri string, userAgent string, do fun
 	defer close(doneCh)
 
 	if response.StatusCode != http.StatusOK {
+		// Only an error message is expected, bound it.
+		response.Body = http.MaxBytesReader(nil, response.Body, 1024*1024)
+
 		_, _, err := incusParseResponse(response)
 		if err != nil {
 			return nil, err
@@ -332,6 +336,8 @@ func incusDownloadImage(fingerprint string, uri string, userAgent string, do fun
 			return nil, fmt.Errorf("Image fingerprint doesn't match. Got %s expected %s", hash, fingerprint)
 		}
 
+		resp.Fingerprint = hash
+
 		return &resp, nil
 	}
 
@@ -352,13 +358,16 @@ func incusDownloadImage(fingerprint string, uri string, userAgent string, do fun
 	}
 
 	resp.MetaSize = size
-	resp.MetaName = filename
+	// Basename the server-provided name to prevent path traversal.
+	resp.MetaName = filepath.Base(filename)
 
 	// Check the hash
 	hash := fmt.Sprintf("%x", hash256.Sum(nil))
 	if imageType != "oci" && !strings.HasPrefix(hash, fingerprint) {
 		return nil, fmt.Errorf("Image fingerprint doesn't match. Got %s expected %s", hash, fingerprint)
 	}
+
+	resp.Fingerprint = hash
 
 	return &resp, nil
 }
@@ -610,7 +619,7 @@ func (r *ProtocolIncus) CreateImage(image api.ImagesPost, args *ImageCreateArgs)
 	defer func() { _ = resp.Body.Close() }()
 
 	// Handle errors
-	response, _, err := incusParseResponse(resp)
+	response, _, err := r.parseResponse(resp)
 	if err != nil {
 		return nil, err
 	}

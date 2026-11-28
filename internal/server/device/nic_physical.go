@@ -35,6 +35,16 @@ func (d *nicPhysical) CanHotPlug() bool {
 	return true
 }
 
+// CanMigrate returns whether the device can be migrated to any other cluster member.
+func (d *nicPhysical) CanMigrate() bool {
+	// If we're looking at a managed physical NIC, assume it's migratable.
+	if d.config["network"] != "" {
+		return true
+	}
+
+	return false
+}
+
 // validateConfig checks the supplied config for correctness.
 func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 	if !instanceSupported(instConf.Type(), instancetype.Container, instancetype.VM) {
@@ -85,6 +95,15 @@ func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 		//  managed: no
 		//  shortdesc: The Maximum Transmit Unit (MTU) of the new interface
 		"mtu",
+
+		// gendoc:generate(entity=devices, group=nic_physical, key=attached)
+		//
+		// ---
+		//  type: bool
+		//  default: `true`
+		//  required: no
+		//  shortdesc: Whether the NIC is plugged in or not
+		"attached",
 	}
 
 	if instConf.Type() == instancetype.Container || instConf.Type() == instancetype.Any {
@@ -94,7 +113,14 @@ func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 		//  type: integer
 		//  managed: no
 		//  shortdesc: The VLAN ID to attach to
-		optionalFields = append(optionalFields, "hwaddr", "vlan")
+
+		// gendoc:generate(entity=devices, group=nic_physical, key=vlan.tagged)
+		//
+		// ---
+		//  type: integer
+		//  managed: no
+		//  shortdesc: Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic
+		optionalFields = append(optionalFields, "hwaddr", "vlan", "vlan.tagged")
 	}
 
 	// gendoc:generate(entity=devices, group=nic_physical, key=network)
@@ -106,7 +132,7 @@ func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 	if d.config["network"] != "" {
 		requiredFields = append(requiredFields, "network")
 
-		bannedKeys := []string{"nictype", "parent", "mtu", "vlan", "gvrp"}
+		bannedKeys := []string{"nictype", "parent", "mtu", "vlan", "vlan.tagged", "gvrp"}
 		for _, bannedKey := range bannedKeys {
 			if d.config[bannedKey] != "" {
 				return fmt.Errorf("Cannot use %q property in conjunction with %q property", bannedKey, "network")
@@ -147,7 +173,7 @@ func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 		//  default: randomly assigned
 		//  managed: no
 		//  shortdesc: The MAC address of the new interface
-		optionalFields = append(optionalFields, "hwaddr")
+		optionalFields = append(optionalFields, "hwaddr", "vlan", "vlan.tagged")
 
 		// Copy certain keys verbatim from the network's settings.
 		for _, field := range optionalFields {
@@ -171,7 +197,8 @@ func (d *nicPhysical) validateConfig(instConf instance.ConfigReader) error {
 
 // validateEnvironment checks the runtime environment for correctness.
 func (d *nicPhysical) validateEnvironment() error {
-	if d.inst.Type() == instancetype.VM && util.IsTrue(d.inst.ExpandedConfig()["migration.stateful"]) {
+	isParentBridge := util.PathExists(fmt.Sprintf("/sys/class/net/%s/bridge", d.config["parent"]))
+	if d.inst.Type() == instancetype.VM && util.IsTrue(d.inst.ExpandedConfig()["migration.stateful"]) && !isParentBridge {
 		return errors.New("Network physical devices cannot be used when migration.stateful is enabled")
 	}
 
@@ -188,6 +215,11 @@ func (d *nicPhysical) validateEnvironment() error {
 
 // Start is run when the device is added to a running instance or instance is starting up.
 func (d *nicPhysical) Start() (*deviceConfig.RunConfig, error) {
+	// Ignore detached NICs.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil, nil
+	}
+
 	err := d.validateEnvironment()
 	if err != nil {
 		return nil, err
@@ -203,7 +235,7 @@ func (d *nicPhysical) Start() (*deviceConfig.RunConfig, error) {
 		bridgedConfig["network"] = ""
 
 		// Instantiate the new device.
-		bridged, err := load(d.inst, d.state, d.inst.Project().Name, d.inst.Name(), bridgedConfig, d.volatileGet, d.volatileSet)
+		bridged, err := load(d.inst, d.state, d.inst.Project().Name, d.name, bridgedConfig, d.volatileGet, d.volatileSet)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to initialize bridged device: %w", err)
 		}
@@ -414,7 +446,7 @@ func (d *nicPhysical) Stop() (*deviceConfig.RunConfig, error) {
 		bridgedConfig["network"] = ""
 
 		// Instantiate the new device.
-		bridged, err := load(d.inst, d.state, d.inst.Project().Name, d.inst.Name(), bridgedConfig, d.volatileGet, d.volatileSet)
+		bridged, err := load(d.inst, d.state, d.inst.Project().Name, d.name, bridgedConfig, d.volatileGet, d.volatileSet)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to initialize bridged device: %w", err)
 		}
@@ -435,7 +467,7 @@ func (d *nicPhysical) Stop() (*deviceConfig.RunConfig, error) {
 			DeviceName:     fmt.Sprintf("%s-%s-%s", d.name, v["last_state.usb.bus"], v["last_state.usb.device"]),
 			HostDevicePath: fmt.Sprintf("/dev/bus/usb/%s/%s", v["last_state.usb.bus"], v["last_state.usb.device"]),
 		})
-	} else {
+	} else if util.IsTrueOrEmpty(d.config["attached"]) {
 		// Handle all other NICs.
 		runConf.NetworkInterface = []deviceConfig.RunConfigItem{
 			{Key: "link", Value: v["host_name"]},
@@ -452,6 +484,7 @@ func (d *nicPhysical) postStop() error {
 			"host_name":                "",
 			"last_state.hwaddr":        "",
 			"last_state.mtu":           "",
+			"last_state.kind":          "",
 			"last_state.created":       "",
 			"last_state.pci.slot.name": "",
 			"last_state.pci.driver":    "",
@@ -527,4 +560,13 @@ func IsPhysicalNICWithBridge(s *state.State, deviceProjectName string, d deviceC
 	}
 
 	return false
+}
+
+// Update applies configuration changes to a started device.
+func (d *nicPhysical) Update(oldDevices deviceConfig.Devices, isRunning bool) error {
+	if isRunning {
+		return d.setNICLink()
+	}
+
+	return nil
 }

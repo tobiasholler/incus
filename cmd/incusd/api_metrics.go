@@ -102,11 +102,20 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 	metricSet := metrics.NewMetricSet(nil)
 
 	var projectNames []string
+	var intMetrics *metrics.MetricSet
 
 	err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
 		// Figure out the projects to retrieve.
 		if projectName != "" {
-			projectNames = []string{projectName}
+			// Only existing projects get a cache entry.
+			exists, err := dbCluster.ProjectExists(ctx, tx.Tx(), projectName)
+			if err != nil {
+				return err
+			}
+
+			if exists {
+				projectNames = []string{projectName}
+			}
 		} else {
 			// Get all project names if no specific project requested.
 			projects, err := dbCluster.GetProjects(ctx, tx.Tx())
@@ -121,7 +130,7 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 		}
 
 		// Add internal metrics.
-		metricSet.Merge(internalMetrics(ctx, s, tx))
+		intMetrics = internalMetrics(ctx, s, tx)
 
 		return nil
 	})
@@ -161,6 +170,9 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 
 	// If all valid, return immediately.
 	if len(projectsToFetch) == 0 {
+		// Merge in the internal metrics.
+		metricSet.Merge(intMetrics)
+
 		return getFilteredMetrics(s, r, compress, metricSet)
 	}
 
@@ -179,6 +191,9 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 
 	// Setup a new response.
 	metricSet = metrics.NewMetricSet(nil)
+
+	// Merge in the internal metrics.
+	metricSet.Merge(intMetrics)
 
 	// Check if any of the missing data has been filled in since acquiring the lock.
 	// As its possible another request was already populating the cache when we tried to take the lock.
@@ -266,6 +281,13 @@ func metricsGet(d *Daemon, r *http.Request) response.Response {
 
 	if metricsCache == nil {
 		metricsCache = map[string]metricsCacheEntry{}
+	}
+
+	// Drop the entries of projects that aren't scraped anymore.
+	for project, entry := range metricsCache {
+		if entry.expiry.Before(time.Now()) {
+			delete(metricsCache, project)
+		}
 	}
 
 	updatedProjects := []string{}
@@ -368,16 +390,16 @@ func internalMetrics(ctx context.Context, s *state.State, tx *db.ClusterTx) *met
 	out.AddSamples(metrics.GoStackSysBytes, metrics.Sample{Value: float64(ms.StackSys)})
 	out.AddSamples(metrics.GoSysBytes, metrics.Sample{Value: float64(ms.Sys)})
 
-	// If on Incus OS, include OS metrics.
-	if s.OS.IncusOS {
+	// If on IncusOS, include OS metrics.
+	if s.OS.IncusOS != nil {
 		client := http.Client{}
 		client.Transport = &http.Transport{
 			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
 				return net.DialTimeout("tcp", "127.0.0.1:9100", 50*time.Millisecond)
 			},
 			DisableKeepAlives:     true,
-			ExpectContinueTimeout: time.Second * 3,
-			ResponseHeaderTimeout: time.Second * 3,
+			ExpectContinueTimeout: time.Second * 5,
+			ResponseHeaderTimeout: time.Second * 5,
 		}
 
 		resp, err := client.Get("http://incus-os/metrics")

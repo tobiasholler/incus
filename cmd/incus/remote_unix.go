@@ -18,9 +18,10 @@ import (
 	"github.com/spf13/cobra"
 
 	incus "github.com/lxc/incus/v6/client"
-	cli "github.com/lxc/incus/v6/internal/cmd"
+	u "github.com/lxc/incus/v6/cmd/incus/usage"
 	"github.com/lxc/incus/v6/internal/i18n"
 	"github.com/lxc/incus/v6/shared/api"
+	cli "github.com/lxc/incus/v6/shared/cmd"
 )
 
 type cmdRemoteProxy struct {
@@ -33,7 +34,7 @@ type cmdRemoteProxy struct {
 // Command returns a cobra.Command for use with (*cobra.Command).AddCommand.
 func (c *cmdRemoteProxy) Command() *cobra.Command {
 	cmd := &cobra.Command{}
-	cmd.Use = usage("proxy", i18n.G("<remote>: <path>"))
+	cmd.Use = cli.U("proxy", u.Colon(u.Remote), u.Target(u.Placeholder(i18n.G("socket file"))))
 	cmd.Short = i18n.G("Run a local API proxy")
 	cmd.Long = cli.FormatSection(i18n.G("Description"), i18n.G(
 		`Run a local API proxy for the remote`))
@@ -210,6 +211,7 @@ func (t remoteProxyTransport) RoundTrip(r *http.Request) (*http.Response, error)
 type remoteProxyHandler struct {
 	s         incus.InstanceServer
 	transport http.RoundTripper
+	url       string
 
 	mu           *sync.RWMutex
 	connections  *uint64
@@ -234,6 +236,12 @@ func (h remoteProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	*h.connections++
 	h.mu.Unlock()
 
+	// Don't allow cross-origin requests.
+	origin := r.Header.Get("Origin")
+	if origin != "" && origin != h.url {
+		return
+	}
+
 	// Basic auth.
 	if h.token != "" {
 		// Parse query URL.
@@ -244,6 +252,8 @@ func (h remoteProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		token := values.Get("auth_token")
 		if token != "" {
+			// If a token was passed through the URL, persist it as a cookie.
+
 			tokenCookie := http.Cookie{
 				Name:     "auth_token",
 				Value:    token,
@@ -255,11 +265,21 @@ func (h remoteProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 			http.SetCookie(w, &tokenCookie)
 		} else {
+			// If not, attempt to pull it from the cookie.
 			cookie, err := r.Cookie("auth_token")
-			if err != nil || cookie.Value != h.token {
+			if err != nil {
+				// Fail authentication if no cookie can be found.
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
+
+			token = cookie.Value
+		}
+
+		// Check the user token against the expected value.
+		if token != h.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
 		}
 	}
 

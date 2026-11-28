@@ -418,10 +418,26 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-infiniband end -->
 <!-- config group devices-nic_bridged start -->
+```{config:option} attached devices-nic_bridged
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_bridged
 :managed: "no"
 :shortdesc: "Boot priority for VMs (higher value boots first)"
 :type: "integer"
+
+```
+
+```{config:option} connected devices-nic_bridged
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
 
 ```
 
@@ -493,14 +509,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```{config:option} limits.egress devices-nic_bridged
 :managed: "no"
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_bridged
 :managed: "no"
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
@@ -643,6 +659,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_bridged end -->
 <!-- config group devices-nic_ipvlan start -->
+```{config:option} attached devices-nic_ipvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} gvrp devices-nic_ipvlan
 :default: "false"
 :shortdesc: "Register VLAN using GARP VLAN Registration Protocol"
@@ -730,10 +754,26 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_ipvlan end -->
 <!-- config group devices-nic_macvlan start -->
+```{config:option} attached devices-nic_macvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_macvlan
 :managed: "no"
 :shortdesc: "Boot priority for VMs (higher value boots first)"
 :type: "integer"
+
+```
+
+```{config:option} connected devices-nic_macvlan
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network (VM only)"
+:type: "bool"
 
 ```
 
@@ -816,10 +856,26 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} attached devices-nic_ovn
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_ovn
 :managed: "no"
 :shortdesc: "Boot priority for VMs (higher value boots first)"
 :type: "integer"
+
+```
+
+```{config:option} connected devices-nic_ovn
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network (requires `acceleration` set to `none`)"
+:type: "bool"
 
 ```
 
@@ -892,6 +948,35 @@ With VMs, this option supports mounting file system disk devices and paths withi
 :managed: "no"
 :shortdesc: "Comma-delimited list of IPv6 static routes to route to the NIC and publish on uplink network"
 :type: "string"
+
+```
+
+```{config:option} limits.egress devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.ingress devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
+:type: "string"
+
+```
+
+```{config:option} limits.max devices-nic_ovn
+:managed: "no"
+:shortdesc: "I/O limit in bit/s for both incoming and outgoing traffic. (same as setting both limits.ingress and limits.egress / mutually exclusive with limits.ingress and limits.egress)"
+:type: "string"
+
+```
+
+```{config:option} limits.priority devices-nic_ovn
+:default: "100"
+:managed: "no"
+:shortdesc: "The priority for outgoing traffic, to be used by the kernel queuing discipline to prioritize network packets"
+:type: "integer"
 
 ```
 
@@ -981,9 +1066,25 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_ovn end -->
 <!-- config group devices-nic_p2p start -->
-```{config:option} boot.priotiry devices-nic_p2p
+```{config:option} attached devices-nic_p2p
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
+```{config:option} boot.priority devices-nic_p2p
 :shortdesc: "Boot priority for VMs (higher value boots first)"
 :type: "integer"
+
+```
+
+```{config:option} connected devices-nic_p2p
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
 
 ```
 
@@ -1021,13 +1122,13 @@ With VMs, this option supports mounting file system disk devices and paths withi
 ```
 
 ```{config:option} limits.egress devices-nic_p2p
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_p2p
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
@@ -1066,6 +1167,14 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 <!-- config group devices-nic_p2p end -->
 <!-- config group devices-nic_physical start -->
+```{config:option} attached devices-nic_physical
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_physical
 :managed: "no"
 :shortdesc: "Boot priority for VMs (higher value boots first)"
@@ -1126,8 +1235,31 @@ With VMs, this option supports mounting file system disk devices and paths withi
 
 ```
 
+```{config:option} vlan.tagged devices-nic_physical
+:managed: "no"
+:shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
+:type: "integer"
+
+```
+
 <!-- config group devices-nic_physical end -->
 <!-- config group devices-nic_routed start -->
+```{config:option} attached devices-nic_routed
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
+```{config:option} connected devices-nic_routed
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is connected to the host network"
+:type: "bool"
+
+```
+
 ```{config:option} gvrp devices-nic_routed
 :default: "false"
 :shortdesc: "Register VLAN using GARP VLAN Registration Protocol"
@@ -1251,13 +1383,13 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 ```
 
 ```{config:option} limits.egress devices-nic_routed
-:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for outgoing traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
 
 ```{config:option} limits.ingress devices-nic_routed
-:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}instances-limit-units)"
+:shortdesc: "I/O limit in bit/s for incoming traffic (various suffixes supported, see {ref}`instances-limit-units`)"
 :type: "string"
 
 ```
@@ -1314,6 +1446,14 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 <!-- config group devices-nic_routed end -->
 <!-- config group devices-nic_sriov start -->
+```{config:option} attached devices-nic_sriov
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the NIC is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} boot.priority devices-nic_sriov
 :managed: "no"
 :shortdesc: "Boot priority for VMs (higher value boots first)"
@@ -1359,11 +1499,40 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} pci devices-nic_sriov
+:required: "no"
+:shortdesc: "The PCI address of the parent host device"
+:type: "string"
+
+```
+
+```{config:option} productid devices-nic_sriov
+:required: "no"
+:shortdesc: "The product ID of the parent host device"
+:type: "string"
+
+```
+
 ```{config:option} security.mac_filtering devices-nic_sriov
 :default: "false"
 :managed: "no"
 :shortdesc: "Prevent the instance from spoofing another instance's MAC address"
 :type: "bool"
+
+```
+
+```{config:option} security.trusted devices-nic_sriov
+:default: "false, if supported by parent device"
+:managed: "no"
+:shortdesc: "Allows the instance to configure the NIC in ways that may negatively impact security."
+:type: "bool"
+
+```
+
+```{config:option} vendorid devices-nic_sriov
+:required: "no"
+:shortdesc: "The vendor ID of the parent host device"
+:type: "string"
 
 ```
 
@@ -1380,6 +1549,14 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 :required: "yes"
 :shortdesc: "PCI address of the device"
 :type: "string"
+
+```
+
+```{config:option} firmware devices-pci
+:default: "true"
+:required: "no"
+:shortdesc: "Whether to expose the device's option ROM to the VM"
+:type: "bool"
 
 ```
 
@@ -1553,6 +1730,12 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 ```
 
+```{config:option} pci devices-unix-hotplug
+:shortdesc: "The PCI address of a USB controller to monitor"
+:type: "string"
+
+```
+
 ```{config:option} productid devices-unix-hotplug
 :shortdesc: "The product ID of the USB device"
 :type: "string"
@@ -1581,6 +1764,14 @@ The custom policy routing table ID to add IPv6 static routes to (in addition to 
 
 <!-- config group devices-unix-hotplug end -->
 <!-- config group devices-usb start -->
+```{config:option} attached devices-usb
+:default: "`true`"
+:required: "no"
+:shortdesc: "Whether the USB device is plugged in or not"
+:type: "bool"
+
+```
+
 ```{config:option} busnum devices-usb
 :shortdesc: "The bus number of which the USB device is attached"
 :type: "int"
@@ -1684,7 +1875,7 @@ If set to `true` will attempt up to 10 restarts over a 1 minute period upon unex
 :liveupdate: "no"
 :shortdesc: "Whether to always start the instance when the daemon starts"
 :type: "bool"
-If set to `false`, restore the last state.
+If unset or set to `last-state`, restores the last state.
 ```
 
 ```{config:option} boot.autostart.delay instance-boot
@@ -1696,11 +1887,12 @@ The number of seconds to wait after the instance started before starting the nex
 ```
 
 ```{config:option} boot.autostart.priority instance-boot
-:defaultdesc: "0"
 :liveupdate: "no"
 :shortdesc: "What order to start the instances in"
 :type: "integer"
 The instance with the highest value is started first.
+Instances without a priority set will be started (with some parallelism) ahead of
+instances with a priority set.
 ```
 
 ```{config:option} boot.host_shutdown_action instance-boot
@@ -1889,6 +2081,20 @@ Specify the kernel modules as a comma-separated list.
 :shortdesc: "Free-form `SMBIOS Type 11` key/value"
 :type: "string"
 `SMBIOS Type 11` configuration keys.
+```
+
+```{config:option} systemd.credential-binary.* instance-miscellaneous
+:liveupdate: "yes"
+:shortdesc: "Systemd credential key/value, where value is Base64 encoded"
+:type: "string"
+Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines. The value is Base64 encoded.
+```
+
+```{config:option} systemd.credential.* instance-miscellaneous
+:liveupdate: "yes"
+:shortdesc: "Systemd credential key/value"
+:type: "string"
+Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines.
 ```
 
 ```{config:option} user.* instance-miscellaneous
@@ -2156,6 +2362,17 @@ The value must be greater than or equal to limits.memory.
 If this option is set to `false`, regular system memory is used.
 ```
 
+```{config:option} limits.memory.oom_priority instance-resource-limits
+:defaultdesc: "`0`"
+:liveupdate: "yes"
+:shortdesc: "Out Of Memory killer priority adjustment for the instance"
+:type: "integer"
+Specify an integer between -1000 and 1000.
+A negative value makes the instance less likely to be killed by the Out Of Memory killer,
+while a positive value makes it more likely to be killed.
+The default value of 0 means no adjustment to the Out Of Memory score.
+```
+
 ```{config:option} limits.memory.swap instance-resource-limits
 :condition: "container"
 :defaultdesc: "`true`"
@@ -2194,6 +2411,54 @@ If left empty, no limit is set.
 :liveupdate: "no"
 :shortdesc: "Whether the `incus-agent` is queried for state information and metrics"
 :type: "bool"
+
+```
+
+```{config:option} security.bpffs.delegate_attachs instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF attach types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_cmds instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF command types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_maps instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF map types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.delegate_progs instance-security
+:condition: "unprivileged container"
+:liveupdate: "no"
+:shortdesc: "What BPF program types to delegate"
+:type: "string"
+See {ref}`bpf-tokens` for more information.
+
+```
+
+```{config:option} security.bpffs.path instance-security
+:condition: "unprivileged container"
+:defaultdesc: "`/sys/fs/bpf`"
+:liveupdate: "no"
+:shortdesc: "The path to mount the BPF file system at"
+:type: "string"
+The specified path must exist in the container.
+The BPF file system is only mounted if any of the `security.bpffs.delegate_*` options are set.
+See {ref}`bpf-tokens` for more information.
 
 ```
 
@@ -2558,6 +2823,12 @@ The original MAC that was used when moving a physical device into an instance.
 Comma-separated list of the last used IP addresses of the network device.
 ```
 
+```{config:option} volatile.<name>.last_state.kind instance-volatile
+:shortdesc: "Network device original kind"
+:type: "string"
+The kind of physical device that was moved into an instance.
+```
+
 ```{config:option} volatile.<name>.last_state.mtu instance-volatile
 :shortdesc: "Network device original MTU"
 :type: "string"
@@ -2622,6 +2893,12 @@ The parent host device used when allocating a VF into an instance.
 :shortdesc: "SR-IOV virtual function original spoof check setting"
 :type: "string"
 The original spoof check setting used when moving a VF into an instance.
+```
+
+```{config:option} volatile.<name>.last_state.vf.trusted instance-volatile
+:shortdesc: "SR-IOV virtual function original trusted setting"
+:type: "string"
+The original trusted setting used when moving a VF into an instance.
 ```
 
 ```{config:option} volatile.<name>.last_state.vf.vlan instance-volatile
@@ -2749,6 +3026,18 @@ It is globally unique across all servers and projects.
 ```{config:option} volatile.vm.definition instance-volatile
 :shortdesc: "QEMU VM definition name (used for migration between versions)"
 :type: "string"
+
+```
+
+```{config:option} volatile.vm.hotplug.memory instance-volatile
+:shortdesc: "Memory setup of the VM as needed for state restoration"
+:type: "string"
+
+```
+
+```{config:option} volatile.vm.needs_reset instance-volatile
+:shortdesc: "Indicates that the VM needs a full reset on next reboot"
+:type: "bool"
 
 ```
 
@@ -3494,6 +3783,14 @@ User keys can be used in search.
 
 ```
 
+```{config:option} dns.mode network_ovn-common
+:condition: "-"
+:default: "`managed`"
+:shortdesc: "DNS registration mode: none for no DNS record, managed for OVN managed records"
+:type: "string"
+
+```
+
 ```{config:option} dns.nameservers network_ovn-common
 :default: "Uplink DNS servers (IPv4 and IPv6 address if no uplink is configured)"
 :shortdesc: "DNS server IPs to advertise to DHCP clients and via Router Advertisements. Both IPv4 and IPv6 addresses get pushed via DHCP, and the first IPv6 address is also advertised as RDNSS via RA."
@@ -3678,6 +3975,70 @@ User keys can be used in search.
 
 ```
 
+```{config:option} tunnel.NAME.group network_ovn-common
+:condition: "`vxlan`"
+:default: "`239.0.0.1`"
+:shortdesc: "Multicast address for `vxlan`"
+:type: "string"
+
+```
+
+```{config:option} tunnel.NAME.id network_ovn-common
+:condition: "`vxlan`"
+:default: "`0`"
+:shortdesc: "Specific tunnel ID to use for the `vxlan` tunnel"
+:type: "integer"
+
+```
+
+```{config:option} tunnel.NAME.interface network_ovn-common
+:condition: "`vxlan`"
+:default: "-"
+:shortdesc: "Specific host interface to use for the tunnel"
+:type: "string"
+
+```
+
+```{config:option} tunnel.NAME.local network_ovn-common
+:condition: "`gre`"
+:default: "-"
+:shortdesc: "Local address for the tunnel"
+:type: "string"
+
+```
+
+```{config:option} tunnel.NAME.port network_ovn-common
+:condition: "`vxlan`"
+:default: "`0`"
+:shortdesc: "Specific port to use for the `vxlan` tunnel"
+:type: "integer"
+
+```
+
+```{config:option} tunnel.NAME.protocol network_ovn-common
+:condition: "standard mode"
+:default: "-"
+:shortdesc: "Tunneling protocol: `vxlan` or `gre`"
+:type: "string"
+
+```
+
+```{config:option} tunnel.NAME.remote network_ovn-common
+:condition: "`gre`"
+:default: "-"
+:shortdesc: "Remote address for the tunnel"
+:type: "string"
+
+```
+
+```{config:option} tunnel.NAME.ttl network_ovn-common
+:condition: "`vxlan`"
+:default: "`1`"
+:shortdesc: "Specific TTL to use for multicast routing topologies"
+:type: "integer"
+
+```
+
 ```{config:option} user.* network_ovn-common
 :shortdesc: "User-provided free-form key/value pairs"
 :type: "string"
@@ -3745,6 +4106,13 @@ User keys can be used in search.
 ```{config:option} vlan network_physical-common
 :condition: "-"
 :shortdesc: "The VLAN ID to attach to"
+:type: "integer"
+
+```
+
+```{config:option} vlan.tagged network_physical-common
+:condition: "Parent must be an existing bridge"
+:shortdesc: "Comma-delimited list of VLAN IDs or VLAN ranges to join for tagged traffic"
 :type: "integer"
 
 ```
@@ -3874,6 +4242,13 @@ User keys can be used in search.
 
 <!-- config group network_sriov-common end -->
 <!-- config group network_zone-common start -->
+```{config:option} dns.contact network_zone-common
+:required: "no"
+:shortdesc: "Admin contact email for DNS server"
+:type: "string"
+
+```
+
 ```{config:option} dns.nameservers network_zone-common
 :required: "no"
 :shortdesc: "Comma-separated list of DNS server FQDNs (for NS records)"
@@ -4127,6 +4502,8 @@ Possible values are `allow`, `block`, or `managed`.
 - When set to `block`, this option prevents using all network devices.
 - When set to `managed`, this option allows using network devices only if `network=` is set.
 - When set to `allow`, there is no restriction on which network devices can be used.
+
+Unless set to `allow`, the `host_name` option of network devices can't be set.
 ```
 
 ```{config:option} restricted.devices.pci project-restricted
@@ -4183,6 +4560,13 @@ This option specifies the host GID ranges that are allowed in the instance's {co
 This option specifies the host UID ranges that are allowed in the instance's {config:option}`instance-raw:raw.idmap` setting.
 ```
 
+```{config:option} restricted.images.servers project-restricted
+:shortdesc: "Which image servers (HTTP host) are allowed for us in this project"
+:type: "string"
+Specify a comma-delimited list of image servers domains that are allowed for use in this project.
+If this option is not set, all image servers are accessible.
+```
+
 ```{config:option} restricted.networks.access project-restricted
 :shortdesc: "Which network names are allowed for use in this project"
 :type: "string"
@@ -4204,6 +4588,7 @@ Specify a comma-delimited list of network integrations that can be used by netwo
 :type: "string"
 Specify a comma-delimited list of network subnets from the uplink networks that are allocated for use in this project.
 Use the form `<uplink>:<subnet>`.
+Host-side routes on bridged NICs must fall within the subnets listed for their network.
 ```
 
 ```{config:option} restricted.networks.uplinks project-restricted
@@ -4272,6 +4657,15 @@ Possible values are `bzip2`, `gzip`, `lz4`, `lzma`, `xz`, `zstd` or `none`.
 :shortdesc: "When an unused cached remote image is flushed in the project"
 :type: "integer"
 Specify the number of days after which the unused cached image expires.
+```
+
+```{config:option} network.hwaddr_pattern project-specific
+:scope: "global"
+:shortdesc: "MAC address template"
+:type: "string"
+Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+Every `x` in the template will be replaced by a random character in `0`–`f`.
+Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
 ```
 
 ```{config:option} user.* project-specific
@@ -4916,7 +5310,26 @@ Specify the volume using the syntax `POOL/VOLUME`.
 Specify the volume using the syntax `POOL/VOLUME`.
 ```
 
+```{config:option} storage.logs_volume server-miscellaneous
+:scope: "local"
+:shortdesc: "Volume to use to store instance log directories"
+:type: "string"
+Specify the volume using the syntax `POOL/VOLUME`.
+```
+
 <!-- config group server-miscellaneous end -->
+<!-- config group server-network start -->
+```{config:option} network.hwaddr_pattern server-network
+:defaultdesc: "`10:66:6a:xx:xx:xx`"
+:scope: "global"
+:shortdesc: "MAC address template"
+:type: "string"
+Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+Every `x` in the template will be replaced by a random character in `0`–`f`.
+Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
+```
+
+<!-- config group server-network end -->
 <!-- config group server-oidc start -->
 ```{config:option} oidc.audience server-oidc
 :scope: "global"
@@ -4977,3 +5390,1114 @@ This value is required by some providers.
 ```
 
 <!-- config group server-openfga end -->
+<!-- config group storage_btrfs-common start -->
+```{config:option} btrfs.mount_options storage_btrfs-common
+:default: "`user_subvol_rm_allowed`"
+:scope: "global"
+:shortdesc: "Mount options for block devices"
+:type: "string"
+
+```
+
+```{config:option} size storage_btrfs-common
+:default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB)"
+:scope: "local"
+:shortdesc: "Size of the storage pool when creating loop-based pools (in bytes, suffixes supported, can be increased to grow storage pool)"
+:type: "string"
+
+```
+
+```{config:option} source storage_btrfs-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Path to an existing block device, loop file or Btrfs subvolume"
+:type: "string"
+
+```
+
+```{config:option} source.wipe storage_btrfs-common
+:default: "`false`"
+:scope: "local"
+:shortdesc: "Wipe the block device specified in `source` prior to creating the storage pool"
+:type: "bool"
+
+```
+
+<!-- config group storage_btrfs-common end -->
+<!-- config group storage_bucket_btrfs-common start -->
+```{config:option} size storage_bucket_btrfs-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage bucket"
+:type: "string"
+
+```
+
+<!-- config group storage_bucket_btrfs-common end -->
+<!-- config group storage_bucket_cephobject-common start -->
+```{config:option} size storage_bucket_cephobject-common
+:default: "-"
+:shortdesc: "Quota of the storage bucket"
+:type: "string"
+
+```
+
+<!-- config group storage_bucket_cephobject-common end -->
+<!-- config group storage_bucket_lvm-common start -->
+```{config:option} size storage_bucket_lvm-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage bucket"
+:type: "string"
+
+```
+
+<!-- config group storage_bucket_lvm-common end -->
+<!-- config group storage_bucket_zfs-common start -->
+```{config:option} size storage_bucket_zfs-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage bucket"
+:type: "string"
+
+```
+
+<!-- config group storage_bucket_zfs-common end -->
+<!-- config group storage_ceph-common start -->
+```{config:option} ceph.cluster_name storage_ceph-common
+:default: "`ceph`"
+:scope: "global"
+:shortdesc: "Name of the Ceph cluster in which to create new storage pools"
+:type: "string"
+
+```
+
+```{config:option} ceph.osd.data_pool_name storage_ceph-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Name of the OSD data pool"
+:type: "string"
+
+```
+
+```{config:option} ceph.osd.force_reuse storage_ceph-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Deprecated, should not be used."
+:type: "bool"
+
+```
+
+```{config:option} ceph.osd.pg_name storage_ceph-common
+:default: "`32`"
+:scope: "global"
+:shortdesc: "Number of placement groups for the OSD storage pool"
+:type: "string"
+
+```
+
+```{config:option} ceph.osd.pool_name storage_ceph-common
+:default: "name of the pool"
+:scope: "global"
+:shortdesc: "Name of the OSD storage pool"
+:type: "string"
+
+```
+
+```{config:option} ceph.rbd.clone_copy storage_ceph-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether to use RBD lightweight clones rather than full dataset copies"
+:type: "bool"
+
+```
+
+```{config:option} ceph.rbd.du storage_ceph-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether to use RBD `du` to obtain disk usage data for stopped instances"
+:type: "bool"
+
+```
+
+```{config:option} ceph.rbd.features storage_ceph-common
+:default: "`layering`"
+:scope: "global"
+:shortdesc: "Comma-separated list of RBD features to enable on the volumes"
+:type: "string"
+
+```
+
+```{config:option} ceph.user.name storage_ceph-common
+:default: "`admin`"
+:scope: "global"
+:shortdesc: "The Ceph user to use when creating storage pools and volumes"
+:type: "string"
+
+```
+
+```{config:option} source storage_ceph-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Existing OSD storage pool to use"
+:type: "string"
+
+```
+
+```{config:option} volatile.pool.pristine storage_ceph-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether the pool was empty on creation time"
+:type: "string"
+
+```
+
+<!-- config group storage_ceph-common end -->
+<!-- config group storage_cephfs-common start -->
+```{config:option} cephfs.cluster_name storage_cephfs-common
+:default: "`ceph`"
+:scope: "global"
+:shortdesc: "Name of the Ceph cluster that contains the CephFS file system"
+:type: "string"
+
+```
+
+```{config:option} cephfs.create_missing storage_cephfs-common
+:default: "`false`"
+:scope: "global"
+:shortdesc: "Create the file system and the missing data and metadata OSD pools"
+:type: "bool"
+
+```
+
+```{config:option} cephfs.data_pool storage_cephfs-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Data OSD pool name to create for the file system"
+:type: "string"
+
+```
+
+```{config:option} cephfs.fscache storage_cephfs-common
+:default: "`false`"
+:scope: "global"
+:shortdesc: "Enable use of kernel `fscache` and `cachefilesd`"
+:type: "bool"
+
+```
+
+```{config:option} cephfs.meta_pool storage_cephfs-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Metadata OSD pool name to create for the file system"
+:type: "string"
+
+```
+
+```{config:option} cephfs.osd_pg_num storage_cephfs-common
+:default: "-"
+:scope: "global"
+:shortdesc: "OSD pool `pg_num` to use when creating missing OSD pools"
+:type: "string"
+
+```
+
+```{config:option} cephfs.path storage_cephfs-common
+:default: "`/`"
+:scope: "global"
+:shortdesc: "The base path for the CephFS mount"
+:type: "string"
+
+```
+
+```{config:option} cephfs.user.name storage_cephfs-common
+:default: "`admin`"
+:scope: "global"
+:shortdesc: "The Ceph user to use"
+:type: "string"
+
+```
+
+```{config:option} source storage_cephfs-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Existing CephFS file system or file system path to use"
+:type: "string"
+
+```
+
+```{config:option} volatile.pool.pristine storage_cephfs-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether the CephFS file system was empty on creation time"
+:type: "string"
+
+```
+
+<!-- config group storage_cephfs-common end -->
+<!-- config group storage_cephobject-common start -->
+```{config:option} cephobject.bucket_name_prefix storage_cephobject-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Prefix to add to bucket names in Ceph"
+:type: "string"
+
+```
+
+```{config:option} cephobject.cluster_name storage_cephobject-common
+:default: "`ceph`"
+:scope: "global"
+:shortdesc: "The Ceph cluster to use"
+:type: "string"
+
+```
+
+```{config:option} cephobject.radosgw.endpoint storage_cephobject-common
+:default: "-"
+:scope: "global"
+:shortdesc: "URL of the `radosgw` gateway process"
+:type: "string"
+
+```
+
+```{config:option} cephobject.radosgw.endpoint_cert_file storage_cephobject-common
+:default: "-"
+:scope: "global"
+:shortdesc: "Path to the file containing the TLS client certificate to use for endpoint communication"
+:type: "string"
+
+```
+
+```{config:option} cephobject.user.name storage_cephobject-common
+:default: "`admin`"
+:scope: "global"
+:shortdesc: "The Ceph user to use"
+:type: "string"
+
+```
+
+```{config:option} volatile.pool.pristine storage_cephobject-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether the `radosgw` `incus-admin` user existed at creation time"
+:type: "string"
+
+```
+
+<!-- config group storage_cephobject-common end -->
+<!-- config group storage_dir-common start -->
+```{config:option} rsync.bwlimit storage_dir-common
+:default: "`0` (no limit)"
+:scope: "global"
+:shortdesc: "The upper limit to be placed on the socket I/O when `rsync` must be used to transfer storage entities"
+:type: "string"
+
+```
+
+```{config:option} rsync.compression storage_dir-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether to use compression while migrating storage pools"
+:type: "bool"
+
+```
+
+```{config:option} source storage_dir-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Path to an existing directory"
+:type: "string"
+
+```
+
+<!-- config group storage_dir-common end -->
+<!-- config group storage_lvm-common start -->
+```{config:option} block.type storage_lvm-common
+:condition: "block-based volume"
+:default: "same as `volume.block.type`"
+:shortdesc: "Type of the block volume"
+
+```
+
+```{config:option} lvm.metadata_size storage_lvm-common
+:default: "`0` (auto)"
+:scope: "global"
+:shortdesc: "The size of the metadata space for the physical volume."
+:type: "string"
+
+```
+
+```{config:option} lvm.thinpool_metadata_size storage_lvm-common
+:default: "`0` (auto)"
+:scope: "global"
+:shortdesc: "The size of the thin pool metadata volume (the default is to let LVM calculate an appropriate size). Not usable with `lvmcluster`."
+:type: "string"
+
+```
+
+```{config:option} lvm.thinpool_name storage_lvm-common
+:default: "`IncusThinPool`"
+:scope: "local"
+:shortdesc: "Thin pool where volumes are created. Not usable with `lvmcluster`."
+:type: "string"
+
+```
+
+```{config:option} lvm.use_thinpool storage_lvm-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether the storage pool uses a thin pool for logical volumes. Not usable with `lvmcluster`."
+:type: "bool"
+
+```
+
+```{config:option} lvm.vg.force_reuse storage_lvm-common
+:default: "`false`"
+:scope: "local"
+:shortdesc: "Force using an existing non-empty volume group. Not usable with `lvmcluster`."
+:type: "bool"
+
+```
+
+```{config:option} lvm.vg_name storage_lvm-common
+:default: "name of the pool"
+:scope: "local"
+:shortdesc: "Name of the volume group to create."
+:type: "string"
+
+```
+
+```{config:option} size storage_lvm-common
+:default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB) for `lvm`."
+:scope: "local"
+:shortdesc: "Storage pool size (in bytes, suffixes supported, can be increased to grow storage pool). `lvmcluster` pools: cannot set at creation, but can be updated."
+:type: "string"
+
+```
+
+```{config:option} source storage_lvm-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Path to an existing block device, loop file or LVM volume group."
+:type: "string"
+
+```
+
+```{config:option} source.wipe storage_lvm-common
+:default: "`false`"
+:scope: "local"
+:shortdesc: "Wipe the block device specified in `source` prior to creating the storage pool."
+:type: "bool"
+
+```
+
+<!-- config group storage_lvm-common end -->
+<!-- config group storage_volume_btrfs-common start -->
+```{config:option} initial.gid storage_volume_btrfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_btrfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_btrfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} security.shared storage_volume_btrfs-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.unmapped storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} size storage_volume_btrfs-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}} [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_btrfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+<!-- config group storage_volume_btrfs-common end -->
+<!-- config group storage_volume_ceph-common start -->
+```{config:option} block.filesystem storage_volume_ceph-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.filesystem`"
+:shortdesc: "{{block_filesystem}}"
+:type: "string"
+
+```
+
+```{config:option} block.mount_options storage_volume_ceph-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.mount_options`"
+:shortdesc: "Mount options for block-backed file system volumes"
+:type: "string"
+
+```
+
+```{config:option} initial.gid storage_volume_ceph-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_ceph-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_ceph-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} security.shared storage_volume_ceph-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.unmapped storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} size storage_volume_ceph-common
+:condition: "-"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}} [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_ceph-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+<!-- config group storage_volume_ceph-common end -->
+<!-- config group storage_volume_cephfs-common start -->
+```{config:option} initial.gid storage_volume_cephfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_cephfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_cephfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} security.shared storage_volume_cephfs-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.unmapped storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} size storage_volume_cephfs-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}} [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_cephfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+<!-- config group storage_volume_cephfs-common end -->
+<!-- config group storage_volume_dir-common start -->
+```{config:option} initial.gid storage_volume_dir-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_dir-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_dir-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} security.shared storage_volume_dir-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.size storage_volume_dir-common
+:condition: "appropriate driver"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} security.unmapped storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}}  [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_dir-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+<!-- config group storage_volume_dir-common end -->
+<!-- config group storage_volume_lvm-common start -->
+```{config:option} block.filesystem storage_volume_lvm-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.filesystem`"
+:shortdesc: "{{block_filesystem}}"
+:type: "string"
+
+```
+
+```{config:option} block.mount_options storage_volume_lvm-common
+:condition: "block-based volume with content type `filesystem`"
+:default: "same as `volume.block.mount_options`"
+:shortdesc: "Mount options for block-backed file system volumes"
+:type: "string"
+
+```
+
+```{config:option} initial.gid storage_volume_lvm-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_lvm-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_lvm-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} lvm.stripes storage_volume_lvm-common
+:condition: "-"
+:default: "same as `volume.lvm.stripes`"
+:shortdesc: "Number of stripes to use for new volumes (or thin pool volume)"
+:type: "string"
+
+```
+
+```{config:option} lvm.stripes.size storage_volume_lvm-common
+:condition: "-"
+:default: "same as `volume.lvm.stripes.size`"
+:shortdesc: "Size of stripes to use (at least 4096 bytes and multiple of 512 bytes)"
+:type: "string"
+
+```
+
+```{config:option} lvmcluster.remove_snapshots storage_volume_lvm-common
+:condition: "-"
+:default: "same as `volume.lvmcluster.remove_snapshots` or `false`"
+:shortdesc: "Remove snapshots as needed"
+:type: "bool"
+
+```
+
+```{config:option} security.shared storage_volume_lvm-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.unmapped storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} size storage_volume_lvm-common
+:condition: "default: same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}}  [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_lvm-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+<!-- config group storage_volume_lvm-common end -->
+<!-- config group storage_volume_zfs-common start -->
+```{config:option} block.filesystem storage_volume_zfs-common
+:condition: "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)"
+:default: "same as `volume.block.filesystem`"
+:shortdesc: "{{block_filesystem}}"
+:type: "string"
+
+```
+
+```{config:option} block.mount_options storage_volume_zfs-common
+:condition: "block-based volume with content type `filesystem` (`zfs.block_mode` enabled)"
+:default: "same as `volume.block.mount_options`"
+:shortdesc: "Mount options for block-backed file system volumes"
+:type: "string"
+
+```
+
+```{config:option} initial.gid storage_volume_zfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.gid` or `0`"
+:shortdesc: "GID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.mode storage_volume_zfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.mode` or `711`"
+:shortdesc: "Mode of the volume in the instance"
+:type: "int"
+
+```
+
+```{config:option} initial.uid storage_volume_zfs-common
+:condition: "custom volume with content type `filesystem`"
+:default: "same as `volume.initial.uid` or `0`"
+:shortdesc: "UID of the volume owner in the instance"
+:type: "int"
+
+```
+
+```{config:option} security.shared storage_volume_zfs-common
+:condition: "custom block volume"
+:default: "same as `volume.security.shared` or `false`"
+:shortdesc: "Enable sharing the volume across multiple instances"
+:type: "bool"
+
+```
+
+```{config:option} security.shifted storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.shifted` or `false`"
+:shortdesc: "{{enable_ID_shifting}}"
+:type: "bool"
+
+```
+
+```{config:option} security.unmapped storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.security.unmapped` or `false`"
+:shortdesc: "Disable ID mapping for the volume"
+:type: "bool"
+
+```
+
+```{config:option} size storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.size`"
+:shortdesc: "Size/quota of the storage volume"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.expiry.manual storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.expiry.manual`"
+:shortdesc: "{{snapshot_expiry_format}}"
+:type: "string"
+
+```
+
+```{config:option} snapshots.pattern storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.pattern` or `snap%d`"
+:shortdesc: "{{snapshot_pattern_format}} [^*]"
+:type: "string"
+
+```
+
+```{config:option} snapshots.schedule storage_volume_zfs-common
+:condition: "custom volume"
+:default: "same as `volume.snapshot.schedule`"
+:shortdesc: "{{snapshot_schedule_format}}"
+:type: "string"
+
+```
+
+```{config:option} zfs.block_mode storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.zfs.block_mode`"
+:shortdesc: "Whether to use a formatted `zvol` rather than a {spellexception}`dataset` (`zfs.block_mode` can be set only for custom storage volumes; use `volume.zfs.block_mode` to enable ZFS block mode for all storage volumes in the pool, including instance volumes)"
+:type: "bool"
+
+```
+
+```{config:option} zfs.blocksize storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.zfs.blocksize`"
+:shortdesc: "Size of the ZFS block in range from 512 bytes to 16 MiB (must be power of 2) - for block volume, a maximum value of 128 KiB will be used even if a higher value is set"
+:type: "string"
+
+```
+
+```{config:option} zfs.delegate storage_volume_zfs-common
+:condition: "ZFS 2.2 or higher"
+:default: "same as `volume.zfs.delegate`"
+:shortdesc: "Controls whether to delegate the ZFS dataset and anything underneath it to the container(s) using it. Allows the use of the `zfs` command in the container"
+:type: "bool"
+
+```
+
+```{config:option} zfs.remove_snapshots storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.zfs.remove_snapshots` or `false`"
+:shortdesc: "Remove snapshots as needed"
+:type: "bool"
+
+```
+
+```{config:option} zfs.reserve_space storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.zfs.reserve_space` or `false`"
+:shortdesc: "Use `reservation`/`refreservation` along with `quota`/`refquota`"
+:type: "bool"
+
+```
+
+```{config:option} zfs.use_refquota storage_volume_zfs-common
+:condition: "-"
+:default: "same as `volume.zfsuse_refquota` or `false`"
+:shortdesc: "Use `refquota` instead of `quota` for space"
+:type: "bool"
+
+```
+
+<!-- config group storage_volume_zfs-common end -->
+<!-- config group storage_zfs-common start -->
+```{config:option} size storage_zfs-common
+:default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB)"
+:scope: "local"
+:shortdesc: "Size of the storage pool when creating loop-based pools (in bytes, suffixes supported, can be increased to grow storage pool)"
+:type: "string"
+
+```
+
+```{config:option} source storage_zfs-common
+:default: "-"
+:scope: "local"
+:shortdesc: "Path to existing block device(s), loop file or ZFS dataset/pool. Multiple block devices should be separated by `,`. When listing block devices, you can also prefix them with `vdev` type. To specify a `vdev` type, use an `=` sign between the `vdev` type and the block devices (e.g., `mirror=/dev/sda,/dev/sdb`). Only `stripe`, `mirror`, `raidz1` and `raidz2` `vdev` types are supported."
+:type: "string"
+
+```
+
+```{config:option} source.wipe storage_zfs-common
+:default: "`false`"
+:scope: "local"
+:shortdesc: "Wipe the block device specified in `source` prior to creating the storage pool"
+:type: "bool"
+
+```
+
+```{config:option} zfs.clone_copy storage_zfs-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Whether to use ZFS lightweight clones rather than full {spellexception}`dataset` copies (Boolean), or `rebase` to copy based on the initial image"
+:type: "string"
+
+```
+
+```{config:option} zfs.export storage_zfs-common
+:default: "`true`"
+:scope: "global"
+:shortdesc: "Disable zpool export while unmount performed"
+:type: "bool"
+
+```
+
+```{config:option} zfs.pool_name storage_zfs-common
+:default: "name of the pool"
+:scope: "local"
+:shortdesc: "Name of the zpool"
+:type: "string"
+
+```
+
+<!-- config group storage_zfs-common end -->

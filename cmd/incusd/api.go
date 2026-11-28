@@ -18,10 +18,12 @@ import (
 	clusterRequest "github.com/lxc/incus/v6/internal/server/cluster/request"
 	"github.com/lxc/incus/v6/internal/server/db"
 	"github.com/lxc/incus/v6/internal/server/instance"
+	"github.com/lxc/incus/v6/internal/server/project"
 	"github.com/lxc/incus/v6/internal/server/request"
 	"github.com/lxc/incus/v6/internal/server/response"
 	storagePools "github.com/lxc/incus/v6/internal/server/storage"
 	"github.com/lxc/incus/v6/internal/server/storage/s3"
+	"github.com/lxc/incus/v6/internal/server/storage/s3/miniod"
 	"github.com/lxc/incus/v6/shared/api"
 	"github.com/lxc/incus/v6/shared/logger"
 	"github.com/lxc/incus/v6/shared/util"
@@ -173,9 +175,10 @@ func restServer(d *Daemon) *http.Server {
 	})
 
 	return &http.Server{
-		Handler:     &httpServer{r: router, d: d},
-		ConnContext: request.SaveConnectionInContext,
-		IdleTimeout: 30 * time.Second,
+		Handler:           &httpServer{r: router, d: d},
+		ConnContext:       request.SaveConnectionInContext,
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
 	}
 }
 
@@ -198,7 +201,12 @@ func hoistReqVM(f func(*Daemon, instance.Instance, http.ResponseWriter, *http.Re
 }
 
 func vSockServer(d *Daemon) *http.Server {
-	return &http.Server{Handler: devIncusAPI(d, hoistReqVM)}
+	return &http.Server{
+		Handler:           devIncusAPI(d, hoistReqVM),
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       3 * time.Second,
+	}
 }
 
 func metricsServer(d *Daemon) *http.Server {
@@ -225,7 +233,13 @@ func metricsServer(d *Daemon) *http.Server {
 		_ = response.NotFound(nil).Render(w)
 	})
 
-	return &http.Server{Handler: &httpServer{r: router, d: d}}
+	return &http.Server{
+		Handler:           &httpServer{r: router, d: d},
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       3 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
 }
 
 func storageBucketsServer(d *Daemon) *http.Server {
@@ -264,20 +278,26 @@ func storageBucketsServer(d *Daemon) *http.Server {
 				return
 			}
 
-			pool, err := storagePools.LoadByName(s, bucket.PoolName)
-			if err != nil {
-				errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
-				errResult.Response(w)
+			// Fast path.
+			minioProc, err := miniod.Get(project.StorageVolume(bucket.Project, bucket.Name))
+			if minioProc == nil || err != nil {
+				// Slow path.
+				logger.Errorf("auth slow")
+				pool, err := storagePools.LoadByName(s, bucket.PoolName)
+				if err != nil {
+					errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
+					errResult.Response(w)
 
-				return
-			}
+					return
+				}
 
-			minioProc, err := pool.ActivateBucket(bucket.Project, bucket.Name, nil)
-			if err != nil {
-				errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
-				errResult.Response(w)
+				minioProc, err = pool.ActivateBucket(bucket.Project, bucket.Name, nil)
+				if err != nil {
+					errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
+					errResult.Response(w)
 
-				return
+					return
+				}
 			}
 
 			u := minioProc.URL()
@@ -344,20 +364,26 @@ func storageBucketsServer(d *Daemon) *http.Server {
 			return
 		}
 
-		pool, err := storagePools.LoadByName(s, bucket.PoolName)
-		if err != nil {
-			errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
-			errResult.Response(w)
+		// Fast path.
+		minioProc, err := miniod.Get(project.StorageVolume(bucket.Project, bucket.Name))
+		if minioProc == nil || err != nil {
+			// Slow path.
+			logger.Errorf("anon slow")
+			pool, err := storagePools.LoadByName(s, bucket.PoolName)
+			if err != nil {
+				errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
+				errResult.Response(w)
 
-			return
-		}
+				return
+			}
 
-		minioProc, err := pool.ActivateBucket(bucket.Project, bucket.Name, nil)
-		if err != nil {
-			errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
-			errResult.Response(w)
+			minioProc, err = pool.ActivateBucket(bucket.Project, bucket.Name, nil)
+			if err != nil {
+				errResult := s3.Error{Code: s3.ErrorCodeInternalError, Message: err.Error()}
+				errResult.Response(w)
 
-			return
+				return
+			}
 		}
 
 		u := minioProc.URL()
@@ -366,7 +392,11 @@ func storageBucketsServer(d *Daemon) *http.Server {
 		rproxy.ServeHTTP(w, r)
 	})
 
-	return &http.Server{Handler: &httpServer{r: router, d: d}}
+	return &http.Server{
+		Handler:           &httpServer{r: router, d: d},
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
+	}
 }
 
 type httpServer struct {

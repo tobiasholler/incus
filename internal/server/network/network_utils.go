@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	cryptoRand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -108,7 +109,7 @@ func UsedByInstanceDevices(s *state.State, networkProjectName string, networkNam
 
 		// Skip instances who's effective network project doesn't match this Network's project.
 		if instNetworkProject != networkProjectName {
-			return nil
+			continue
 		}
 
 		// Look for NIC devices using this network.
@@ -481,6 +482,12 @@ func UpdateDNSMasqStatic(s *state.State, networkName string) error {
 				continue
 			}
 
+			// Skip entries that would break the dnsmasq host file.
+			_, err = net.ParseMAC(d["hwaddr"])
+			if err != nil {
+				continue
+			}
+
 			// Add the new host entries.
 			_, ok := entries[d["parent"]]
 			if !ok {
@@ -809,9 +816,10 @@ func GetHostDevice(parent string, vlan string) string {
 	// If no VLANs are configured, use the default pattern.
 	defaultVlan := fmt.Sprintf("%s.%s", parent, vlan)
 
-	// Handle long interface names.
+	// Handle long interface names, keeping the name unique per parent.
 	if len(defaultVlan) > 15 {
-		defaultVlan = fmt.Sprintf("incus-vlan-%s", vlan)
+		parentHash := sha256.Sum256([]byte(parent))
+		defaultVlan = fmt.Sprintf("iv%s-%s", hex.EncodeToString(parentHash[:])[:6], vlan)
 	}
 
 	if !util.PathExists("/proc/net/vlan/config") {
@@ -886,7 +894,8 @@ func GetLeaseAddresses(networkName string, hwaddr string) ([]net.IP, error) {
 		mac := GetMACSlice(fields[1])
 		macStr := strings.Join(mac, ":")
 
-		if len(macStr) < 17 && fields[4] != "" {
+		// A short hardware address may be a DHCPv6 IAID, the MAC then ends the DUID.
+		if len(macStr) < 17 && len(fields[4]) >= 17 {
 			macStr = fields[4][len(fields[4])-17:]
 		}
 
@@ -960,21 +969,6 @@ func usesIPv6Firewall(netConfig map[string]string) bool {
 	}
 
 	return false
-}
-
-// RandomHwaddr generates a random MAC address from the provided random source.
-func randomHwaddr(r *rand.Rand) string {
-	// Generate a new random MAC address using the usual prefix.
-	ret := bytes.Buffer{}
-	for _, c := range "10:66:6a:xx:xx:xx" {
-		if c == 'x' {
-			ret.WriteString(fmt.Sprintf("%x", r.Int31n(16)))
-		} else {
-			ret.WriteString(string(c))
-		}
-	}
-
-	return ret.String()
 }
 
 // parseIPRange parses an IP range in the format "start-end" and converts it to a iprange.Range.
@@ -1095,6 +1089,16 @@ func VLANInterfaceCreate(parent string, vlanDevice string, vlanID string, gvrp b
 	}
 
 	if InterfaceExists(vlanDevice) {
+		// Make sure the existing interface is the VLAN we'd have created.
+		linkInfo, err := ip.LinkByName(vlanDevice)
+		if err != nil {
+			return false, fmt.Errorf("Failed to get link info for %q: %w", vlanDevice, err)
+		}
+
+		if linkInfo.Kind != "vlan" || linkInfo.Parent != parent || strconv.Itoa(linkInfo.VlanID) != vlanID {
+			return false, fmt.Errorf("Interface %q isn't VLAN %q on %q", vlanDevice, vlanID, parent)
+		}
+
 		return false, nil
 	}
 
@@ -1155,6 +1159,34 @@ func IPInSlice(key net.IP, list []net.IP) bool {
 		}
 	}
 	return false
+}
+
+// IPisBroadcast returns true if the IP address is a broadcast address.
+func IPisBroadcast(subnet *net.IPNet, ipAddress net.IP) bool {
+	if ipAddress == nil || subnet == nil {
+		return false
+	}
+
+	ipv4 := ipAddress.To4()
+	if ipv4 == nil {
+		return false
+	}
+
+	broadcast := make(net.IP, 4)
+	for i := 0; i < 4; i++ {
+		broadcast[i] = subnet.IP[i] | ^subnet.Mask[i]
+	}
+
+	return ipv4.Equal(broadcast)
+}
+
+// IPisNetworkID returns true if the IP address is a network ID.
+func IPisNetworkID(subnet *net.IPNet, ipAddress net.IP) bool {
+	if ipAddress == nil || subnet == nil {
+		return false
+	}
+
+	return ipAddress.Equal(subnet.IP)
 }
 
 // SubnetContains returns true if outerSubnet contains innerSubnet.
@@ -1303,11 +1335,19 @@ func ParsePortRange(r string) (int64, int64, error) {
 		return -1, -1, err
 	}
 
+	if base < 0 || base > 65535 {
+		return -1, -1, fmt.Errorf("Invalid port %q", entries[0])
+	}
+
 	size := int64(1)
 	if len(entries) > 1 {
 		size, err = strconv.ParseInt(entries[1], 10, 64)
 		if err != nil {
 			return -1, -1, err
+		}
+
+		if size > 65535 {
+			return -1, -1, fmt.Errorf("Invalid port %q", entries[1])
 		}
 
 		if size <= base {
@@ -1450,6 +1490,11 @@ func ProxyParseAddr(data string) (*deviceConfig.ProxyAddress, error) {
 			return nil, err
 		}
 
+		// Repeated ranges would expand without limit.
+		if int64(len(newProxyAddr.Ports))+portRange > 65536 {
+			return nil, errors.New("Too many ports")
+		}
+
 		for i := range portRange {
 			newProxyAddr.Ports = append(newProxyAddr.Ports, uint64(portFirst+i))
 		}
@@ -1560,6 +1605,20 @@ func ipInRanges(ipAddr net.IP, ipRanges []iprange.Range) bool {
 		if containsIP {
 			return true
 		}
+	}
+
+	return false
+}
+
+// ipInPointerRanges checks whether the given IP address is contained within any of the
+// provided pointer IP network ranges.
+func ipInPointerRanges(ipAddr net.IP, ipRanges []*iprange.Range) bool {
+	for _, r := range ipRanges {
+		if r == nil { // nil check since we're dealing with pointers here
+			continue
+		}
+
+		return r.ContainsIP(ipAddr)
 	}
 
 	return false

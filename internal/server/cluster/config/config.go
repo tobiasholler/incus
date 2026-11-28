@@ -314,6 +314,11 @@ func (c *Config) OpenFGA() (apiURL string, apiToken string, storeID string) {
 	return c.m.GetString("openfga.api.url"), c.m.GetString("openfga.api.token"), c.m.GetString("openfga.store.id")
 }
 
+// NetworkHWAddrPattern returns the MAC address pattern used in the cluster.
+func (c *Config) NetworkHWAddrPattern() string {
+	return c.m.GetString("network.hwaddr_pattern")
+}
+
 // Loggers returns a map where the key is the logger name and the value is its type.
 func (c *Config) Loggers() (map[string]string, error) {
 	result := make(map[string]string)
@@ -502,7 +507,7 @@ var ConfigSchema = config.Schema{
 	//  scope: global
 	//  defaultdesc: ``
 	//  shortdesc: Environment variables to set during the challenge (used by DNS-01)
-	"acme.provider.environment": {Type: config.String, Default: ""},
+	"acme.provider.environment": {Hidden: true, Type: config.String, Default: ""},
 
 	// gendoc:generate(entity=server, group=acme, key=acme.provider.resolvers)
 	// DNS resolvers to use for performing (recursive) `CNAME` resolving and apex domain determination during DNS-01 challenge.
@@ -697,7 +702,7 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  shortdesc: HTTP proxy to use
-	"core.proxy_http": {},
+	"core.proxy_http": {Hidden: true},
 
 	// gendoc:generate(entity=server, group=core, key=core.proxy_https)
 	// If this option is not specified, the daemon falls back to the `HTTPS_PROXY` environment variable (if set).
@@ -705,7 +710,7 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  shortdesc: HTTPS proxy to use
-	"core.proxy_https": {},
+	"core.proxy_https": {Hidden: true},
 
 	// gendoc:generate(entity=server, group=core, key=core.proxy_ignore_hosts)
 	// Specify this option in a similar format to `NO_PROXY` (for example, `1.2.3.4,1.2.3.5`)
@@ -840,7 +845,7 @@ var ConfigSchema = config.Schema{
 	//  type: string
 	//  scope: global
 	//  shortdesc: Password used for Loki authentication
-	"loki.auth.password": {Deprecated: "Use 'logging.*.target.password' instead"},
+	"loki.auth.password": {Hidden: true, Deprecated: "Use 'logging.*.target.password' instead"},
 
 	// gendoc:generate(entity=server, group=loki, key=loki.api.ca_cert)
 	//
@@ -893,6 +898,17 @@ var ConfigSchema = config.Schema{
 	//  defaultdesc: `lifecycle,logging`
 	//  shortdesc: Events to send to the Loki server
 	"loki.types": {Validator: validate.Optional(validate.IsListOf(validate.IsOneOf("lifecycle", "logging", "network-acl"))), Default: "lifecycle,logging", Deprecated: "Use 'logging.*.types' instead"},
+
+	// gendoc:generate(entity=server, group=network, key=network.hwaddr_pattern)
+	// Specify a MAC address template, e.g. `10:66:6a:xx:xx:xx`, to use within the cluster.
+	// Every `x` in the template will be replaced by a random character in `0`–`f`.
+	// Beware of the birthday paradox! A single `xx` block leads to a 10% collision probability with only 8 addresses; for a double `xx:xx` block, 118 addresses; for a triple `xx:xx:xx` block, 1881; for a quadruple `xx:xx:xx:xx` block, 30084. We provide absolutely no guardrail against that.
+	// ---
+	// type: string
+	// scope: global
+	// defaultdesc: `10:66:6a:xx:xx:xx`
+	// shortdesc: MAC address template
+	"network.hwaddr_pattern": {Default: "10:66:6a:xx:xx:xx", Validator: validate.Optional(validate.IsMACPattern)},
 
 	// gendoc:generate(entity=server, group=openfga, key=openfga.api.token)
 	//
@@ -1003,7 +1019,7 @@ var ConfigSchema = config.Schema{
 	//  scope: global
 	//  defaultdesc: Content of `/etc/ovn/key_host` if present
 	//  shortdesc: OVN SSL client key
-	"network.ovn.client_key": {Default: ""},
+	"network.ovn.client_key": {Hidden: true, Default: ""},
 }
 
 func expiryValidator(value string) error {

@@ -18,7 +18,13 @@ func TestQemuConfigTemplates(t *testing.T) {
 
 	runTest := func(expected string, sections []cfg.Section) {
 		t.Run(expected, func(t *testing.T) {
-			actual := normalize(qemuStringifyCfgPredictably(sections...).String())
+			sb, err := qemuStringifyCfgPredictably(sections...)
+			if err != nil {
+				t.Errorf("Unexpected error: %v", err)
+				return
+			}
+
+			actual := normalize(sb.String())
 			expected = normalize(expected)
 			if actual != expected {
 				t.Errorf("Expected: %s. Got: %s", expected, actual)
@@ -940,6 +946,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				dev:         qemuDevOpts{"pci", "qemu_pcie1", "00.0", false},
 				devName:     "physical-pci-name",
 				pciSlotName: "host-slot",
+				firmware:    true,
 			},
 			`# PCI card ("physical-pci-name" device)
 			[device "dev-incus_physical-pci-name"]
@@ -952,6 +959,7 @@ func TestQemuConfigTemplates(t *testing.T) {
 				dev:         qemuDevOpts{"ccw", "qemu_pcie2", "00.2", true},
 				devName:     "physical-ccw-name",
 				pciSlotName: "host-slot-ccw",
+				firmware:    true,
 			},
 			`# PCI card ("physical-ccw-name" device)
 			[device "dev-incus_physical-ccw-name"]

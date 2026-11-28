@@ -2,9 +2,12 @@ package oidc
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +19,8 @@ import (
 	"github.com/zitadel/oidc/v3/pkg/oidc"
 	"github.com/zitadel/oidc/v3/pkg/op"
 
+	"github.com/lxc/incus/v6/internal/server/request"
+	"github.com/lxc/incus/v6/shared/logger"
 	"github.com/lxc/incus/v6/shared/util"
 )
 
@@ -81,7 +86,7 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	claims, err := o.VerifyAccessToken(ctx, token)
+	claims, err := o.VerifyAccessToken(ctx, r, token)
 	if err != nil {
 		// See if we can refresh the access token.
 		cookie, cookieErr := r.Cookie("oidc_refresh")
@@ -102,7 +107,7 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		}
 
 		// Validate the refreshed token.
-		claims, err = o.VerifyAccessToken(ctx, tokens.AccessToken)
+		claims, err = o.VerifyAccessToken(ctx, r, tokens.AccessToken)
 		if err != nil {
 			return "", &AuthError{err}
 		}
@@ -115,7 +120,7 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 				Value:    tokens.AccessToken,
 				Path:     "/",
 				Secure:   true,
-				HttpOnly: false,
+				HttpOnly: true,
 				SameSite: http.SameSiteStrictMode,
 			}
 
@@ -128,7 +133,7 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 					Value:    tokens.RefreshToken,
 					Path:     "/",
 					Secure:   true,
-					HttpOnly: false,
+					HttpOnly: true,
 					SameSite: http.SameSiteStrictMode,
 				}
 
@@ -147,6 +152,12 @@ func (o *Verifier) Auth(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		return username, nil
 	}
 
+	// An address the provider marks as unverified may belong to someone else.
+	verified, ok := claims.Claims["email_verified"].(bool)
+	if ok && !verified {
+		return claims.Subject, nil
+	}
+
 	user, ok := claims.Claims["email"]
 	if ok && user != nil && user.(string) != "" {
 		return user.(string), nil
@@ -159,6 +170,8 @@ func (o *Verifier) Login(w http.ResponseWriter, r *http.Request) {
 	// Get the provider.
 	provider, err := o.getProvider(r)
 	if err != nil {
+		logger.Error("Failed to get OIDC provider", logger.Ctx{"err": err})
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -187,7 +200,7 @@ func (o *Verifier) Logout(w http.ResponseWriter, r *http.Request) {
 		Name:     "oidc_access",
 		Path:     "/",
 		Secure:   true,
-		HttpOnly: false,
+		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Expires:  time.Unix(0, 0),
 	}
@@ -199,7 +212,7 @@ func (o *Verifier) Logout(w http.ResponseWriter, r *http.Request) {
 		Name:     "oidc_id",
 		Path:     "/",
 		Secure:   true,
-		HttpOnly: false,
+		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Expires:  time.Unix(0, 0),
 	}
@@ -211,7 +224,7 @@ func (o *Verifier) Logout(w http.ResponseWriter, r *http.Request) {
 		Name:     "oidc_refresh",
 		Path:     "/",
 		Secure:   true,
-		HttpOnly: false,
+		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
 		Expires:  time.Unix(0, 0),
 	}
@@ -223,6 +236,8 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 	// Get the provider.
 	provider, err := o.getProvider(r)
 	if err != nil {
+		logger.Error("Failed to get OIDC provider", logger.Ctx{"err": err})
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
@@ -233,7 +248,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 			Value:    tokens.AccessToken,
 			Path:     "/",
 			Secure:   true,
-			HttpOnly: false,
+			HttpOnly: true,
 			SameSite: http.SameSiteStrictMode,
 		}
 
@@ -246,7 +261,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 				Value:    tokens.RefreshToken,
 				Path:     "/",
 				Secure:   true,
-				HttpOnly: false,
+				HttpOnly: true,
 				SameSite: http.SameSiteStrictMode,
 			}
 
@@ -260,7 +275,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 				Value:    tokens.IDToken,
 				Path:     "/",
 				Secure:   true,
-				HttpOnly: false,
+				HttpOnly: true,
 				SameSite: http.SameSiteStrictMode,
 			}
 
@@ -276,7 +291,7 @@ func (o *Verifier) Callback(w http.ResponseWriter, r *http.Request) {
 }
 
 // VerifyAccessToken is a wrapper around op.VerifyAccessToken which avoids having to deal with Go generics elsewhere. It validates the access token (issuer, signature and expiration).
-func (o *Verifier) VerifyAccessToken(ctx context.Context, token string) (*oidc.AccessTokenClaims, error) {
+func (o *Verifier) VerifyAccessToken(ctx context.Context, r *http.Request, token string) (*oidc.AccessTokenClaims, error) {
 	var err error
 
 	if o.accessTokenVerifier == nil {
@@ -291,13 +306,115 @@ func (o *Verifier) VerifyAccessToken(ctx context.Context, token string) (*oidc.A
 		return nil, err
 	}
 
-	// Check that the token includes the configured audience.
-	audience := claims.GetAudience()
-	if o.audience != "" && !slices.Contains(audience, o.audience) {
-		return nil, errors.New("Provided OIDC token doesn't allow the configured audience")
+	if isIDToken(token, claims) {
+		// An ID token passes the access token checks but carries the user's login claims, not the access ones.
+		return nil, errors.New("Provided OIDC token is an ID token, not an access token")
+	}
+
+	if o.audience != "" {
+		// Check that the access token includes the configured audience.
+		if !slices.Contains(claims.GetAudience(), o.audience) {
+			return nil, errors.New("Provided OIDC token doesn't allow the configured audience")
+		}
+	} else if !slices.Contains(claims.GetAudience(), o.clientID) && claims.AuthorizedParty != o.clientID && claims.ClientID != o.clientID {
+		// Without a configured audience, only accept tokens issued for our own client ID.
+		return nil, errors.New("Provided OIDC token wasn't issued for the configured client ID")
+	}
+
+	// Provider-signed JWTs that don't identify a user can't be used to authenticate.
+	err = oidc.CheckSubject(claims)
+	if err != nil {
+		return nil, err
+	}
+
+	// Check if we have a subnet restriction.
+	err = o.validateSubnet(r, claims.Claims["incus.allowed_subnets"])
+	if err != nil {
+		return nil, err
 	}
 
 	return claims, nil
+}
+
+// isIDToken reports whether a verified JWT is an ID token rather than an access token.
+func isIDToken(token string, claims *oidc.AccessTokenClaims) bool {
+	// Only ID tokens carry the hash of the access token issued with them.
+	_, ok := claims.Claims["at_hash"]
+	if ok {
+		return true
+	}
+
+	// Some providers type the header instead.
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+
+	rawHeader, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return false
+	}
+
+	header := struct {
+		Type string `json:"typ"`
+	}{}
+
+	err = json.Unmarshal(rawHeader, &header)
+	if err != nil {
+		return false
+	}
+
+	return header.Type == "ID"
+}
+
+func (o *Verifier) validateSubnet(r *http.Request, claim any) error {
+	// If the claim is missing, allow access.
+	if claim == nil {
+		return nil
+	}
+
+	subnets, ok := claim.([]any)
+	if !ok {
+		// Invalid claim type.
+		return errors.New("Bad type for incus.allowed_subnets OIDC claim")
+	}
+
+	if len(subnets) == 0 {
+		// User isn't allowed from any subnet.
+		return errors.New("Client isn't allowed to connect from its current network")
+	}
+
+	// Check if the requestor is allowed access.
+	requestor := request.CreateRequestor(r)
+
+	found := false
+	for _, subnet := range subnets {
+		subnetStr, ok := subnet.(string)
+		if !ok {
+			continue
+		}
+
+		subnetCIDR, err := netip.ParsePrefix(subnetStr)
+		if err != nil {
+			return fmt.Errorf("Bad subnet in incus.allowed_subnets claim %q: %w", subnet, err)
+		}
+
+		clientIP, err := netip.ParseAddr(requestor.Address)
+		if err != nil {
+			return fmt.Errorf("Bad client address %q: %w", requestor.Address, err)
+		}
+
+		if subnetCIDR.Contains(clientIP) {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return errors.New("Client isn't allowed to connect from its current network")
+	}
+
+	return nil
 }
 
 // WriteHeaders writes the OIDC configuration as HTTP headers so the client can initatiate the device code flow.

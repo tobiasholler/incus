@@ -38,6 +38,9 @@ type ConnectionArgs struct {
 	// User agent string
 	UserAgent string
 
+	// Maximum size of an API response read from the server, 0 for no limit
+	MaxResponseSize int64
+
 	// Authentication type
 	AuthType string
 
@@ -52,6 +55,9 @@ type ConnectionArgs struct {
 
 	// Controls whether a client verifies the server's certificate chain and host name.
 	InsecureSkipVerify bool
+
+	// Controls whether to perform an exact certificate match (will ignore expiry).
+	IdenticalCertificate bool
 
 	// Cookie jar
 	CookieJar http.CookieJar
@@ -132,6 +138,7 @@ func ConnectIncusHTTPWithContext(ctx context.Context, args *ConnectionArgs, clie
 		eventConns:         make(map[string]*websocket.Conn),
 		eventListeners:     make(map[string][]*EventListener),
 		skipEvents:         args.SkipGetEvents,
+		maxResponseSize:    args.MaxResponseSize,
 		tempPath:           args.TempPath,
 	}
 
@@ -221,6 +228,7 @@ func ConnectIncusUnixWithContext(ctx context.Context, path string, args *Connect
 		eventConns:         make(map[string]*websocket.Conn),
 		eventListeners:     make(map[string][]*EventListener),
 		skipEvents:         args.SkipGetEvents,
+		maxResponseSize:    args.MaxResponseSize,
 		project:            projectName,
 		tempPath:           args.TempPath,
 	}
@@ -289,7 +297,7 @@ func ConnectSimpleStreams(uri string, args *ConnectionArgs) (ImageServer, error)
 	}
 
 	// Setup the HTTP client
-	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.Proxy, args.TransportWrapper)
+	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.IdenticalCertificate, args.Proxy, args.TransportWrapper)
 	if err != nil {
 		return nil, err
 	}
@@ -298,6 +306,7 @@ func ConnectSimpleStreams(uri string, args *ConnectionArgs) (ImageServer, error)
 
 	// Get simplestreams client
 	ssClient := simplestreams.NewClient(uri, *httpClient, args.UserAgent)
+	ssClient.SetMaxSize(args.MaxResponseSize)
 	server.ssClient = ssClient
 
 	// Setup the cache
@@ -348,11 +357,12 @@ func ConnectOCI(uri string, args *ConnectionArgs) (ImageServer, error) {
 		httpCertificate: args.TLSServerCert,
 
 		cache:    map[string]ociInfo{},
+		errors:   map[string]error{},
 		tempPath: args.TempPath,
 	}
 
 	// Setup the HTTP client
-	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.Proxy, args.TransportWrapper)
+	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.IdenticalCertificate, args.Proxy, args.TransportWrapper)
 	if err != nil {
 		return nil, err
 	}
@@ -388,6 +398,7 @@ func httpsIncus(ctx context.Context, requestURL string, args *ConnectionArgs) (I
 		eventConns:         make(map[string]*websocket.Conn),
 		eventListeners:     make(map[string][]*EventListener),
 		skipEvents:         args.SkipGetEvents,
+		maxResponseSize:    args.MaxResponseSize,
 		tempPath:           args.TempPath,
 	}
 
@@ -396,7 +407,7 @@ func httpsIncus(ctx context.Context, requestURL string, args *ConnectionArgs) (I
 	}
 
 	// Setup the HTTP client
-	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.Proxy, args.TransportWrapper)
+	httpClient, err := tlsHTTPClient(args.HTTPClient, args.TLSClientCert, args.TLSClientKey, args.TLSCA, args.TLSServerCert, args.InsecureSkipVerify, args.IdenticalCertificate, args.Proxy, args.TransportWrapper)
 	if err != nil {
 		return nil, err
 	}

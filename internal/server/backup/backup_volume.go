@@ -96,7 +96,7 @@ func (b *VolumeBackup) Rename(newName string) error {
 
 	// Rename the database record.
 	err = b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.RenameVolumeBackup(ctx, b.name, newName)
+		return tx.RenameVolumeBackup(ctx, b.id, newName)
 	})
 	if err != nil {
 		return err
@@ -129,7 +129,7 @@ func (b *VolumeBackup) Delete() error {
 
 	// Remove the database record.
 	err := b.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.DeleteStoragePoolVolumeBackup(ctx, b.name)
+		return tx.DeleteStoragePoolVolumeBackup(ctx, b.id)
 	})
 	if err != nil {
 		return err
@@ -147,10 +147,4 @@ func (b *VolumeBackup) Render() *api.StorageVolumeBackup {
 		VolumeOnly:       b.volumeOnly,
 		OptimizedStorage: b.optimizedStorage,
 	}
-}
-
-// Upload pushes the backup to external storage.
-func (b *VolumeBackup) Upload(req *api.BackupTarget) error {
-	backupPath := internalUtil.VarPath("backups", "custom", b.poolName, project.StorageVolume(b.projectName, b.name))
-	return b.upload(backupPath, req)
 }

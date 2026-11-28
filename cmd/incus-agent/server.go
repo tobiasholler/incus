@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	internalIO "github.com/lxc/incus/v6/internal/io"
 	"github.com/lxc/incus/v6/internal/server/response"
@@ -27,7 +28,12 @@ func restServer(tlsConfig *tls.Config, cert *x509.Certificate, debug bool, d *Da
 		createCmd(router, "1.0", c, cert, debug, d)
 	}
 
-	return &http.Server{Handler: router, TLSConfig: tlsConfig}
+	return &http.Server{
+		Handler:           router,
+		TLSConfig:         tlsConfig,
+		IdleTimeout:       30 * time.Second,
+		ReadHeaderTimeout: 3 * time.Second,
+	}
 }
 
 func createCmd(restAPI *http.ServeMux, version string, c APIEndpoint, cert *x509.Certificate, debug bool, d *Daemon) {
@@ -102,12 +108,10 @@ func createCmd(restAPI *http.ServeMux, version string, c APIEndpoint, cert *x509
 func authenticate(r *http.Request, cert *x509.Certificate) bool {
 	clientCerts := map[string]x509.Certificate{"0": *cert}
 
-	for _, cert := range r.TLS.PeerCertificates {
-		trusted, _ := localUtil.CheckTrustState(*cert, clientCerts, nil, false)
-		if trusted {
-			return true
-		}
+	if len(r.TLS.PeerCertificates) == 0 {
+		return false
 	}
 
-	return false
+	trusted, _ := localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], clientCerts, nil, false)
+	return trusted
 }

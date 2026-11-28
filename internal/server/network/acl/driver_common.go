@@ -660,9 +660,13 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 
 	// Apply ACL changes to non-OVN networks on this member.
 	for _, aclNet := range aclNets {
-		err = FirewallApplyACLRules(d.state, d.logger, d.projectName, aclNet)
-		if err != nil {
-			return err
+		// Only trigger application on related bridged networks that directly use the ACL.
+		networkACLs := util.SplitNTrimSpace(aclNet.Config["security.acls"], ",", -1, true)
+		if slices.Contains(networkACLs, d.info.Name) {
+			err = FirewallApplyACLRules(d.state, d.logger, d.projectName, aclNet)
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -724,8 +728,8 @@ func (d *common) Update(config *api.NetworkACLPut, clientType request.ClientType
 		}
 	}
 
-	// Apply ACL changes to non-OVN networks on cluster members.
-	if clientType == request.ClientTypeNormal && len(aclNets) > 0 {
+	// Apply ACL changes to non-OVN networks and bridge NICs on cluster members.
+	if clientType == request.ClientTypeNormal && (len(aclNets) > 0 || len(aclBridgeNICs) > 0) {
 		// Notify all other nodes to update the network if no target specified.
 		notifier, err := cluster.NewNotifier(d.state, d.state.Endpoints.NetworkCert(), d.state.ServerCert(), cluster.NotifyAll)
 		if err != nil {

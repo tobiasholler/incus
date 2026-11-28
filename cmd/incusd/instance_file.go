@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -26,6 +28,7 @@ import (
 	"github.com/lxc/incus/v6/shared/api"
 	"github.com/lxc/incus/v6/shared/logger"
 	"github.com/lxc/incus/v6/shared/revert"
+	"github.com/lxc/incus/v6/shared/util"
 )
 
 func instanceFileHandler(d *Daemon, r *http.Request) response.Response {
@@ -58,7 +61,7 @@ func instanceFileHandler(d *Daemon, r *http.Request) response.Response {
 	}
 
 	// Parse and cleanup the path.
-	path := r.FormValue("path")
+	path := request.QueryParam(r, "path")
 	if path == "" {
 		return response.BadRequest(errors.New("Missing path argument"))
 	}
@@ -154,112 +157,52 @@ func instanceFileGet(s *state.State, inst instance.Instance, path string, r *htt
 	defer reverter.Fail()
 
 	// Get a SFTP client.
-	client, err := inst.FileSFTP()
+	conn, err := inst.FileSFTPConn()
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	client, listing, err := fileSFTPListingClient(conn)
 	if err != nil {
 		return response.InternalError(err)
 	}
 
 	reverter.Add(func() { _ = client.Close() })
 
-	// Get the file stats.
-	stat, err := client.Lstat(path)
+	return fileSFTPGet(client, listing, path, r, reverter, func() {
+		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileRetrieved.Event(inst, logger.Ctx{"path": path}))
+	})
+}
+
+// sftpListingConn bounds what is read back while a directory is being listed.
+type sftpListingConn struct {
+	net.Conn
+
+	listing   atomic.Bool
+	remaining atomic.Int64
+}
+
+// Read reads from the connection, failing once a listing has returned too much.
+func (c *sftpListingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if c.listing.Load() && c.remaining.Add(-int64(n)) < 0 {
+		return n, errors.New("Directory listing too large")
+	}
+
+	return n, err
+}
+
+// fileSFTPListingClient returns a SFTP client whose directory listings can be bounded.
+func fileSFTPListingClient(conn net.Conn) (*sftp.Client, *sftpListingConn, error) {
+	listing := &sftpListingConn{Conn: conn}
+
+	client, err := sftp.NewClientPipe(listing, conn)
 	if err != nil {
-		return response.SmartError(err)
+		_ = conn.Close()
+		return nil, nil, err
 	}
 
-	fileType := "file"
-	if stat.Mode().IsDir() {
-		fileType = "directory"
-	} else if stat.Mode()&os.ModeSymlink == os.ModeSymlink {
-		fileType = "symlink"
-	}
-
-	fs := stat.Sys().(*sftp.FileStat)
-
-	// Prepare the response.
-	headers := map[string]string{
-		"X-Incus-uid":      fmt.Sprintf("%d", fs.UID),
-		"X-Incus-gid":      fmt.Sprintf("%d", fs.GID),
-		"X-Incus-mode":     fmt.Sprintf("%04o", stat.Mode().Perm()),
-		"X-Incus-modified": stat.ModTime().UTC().String(),
-		"X-Incus-type":     fileType,
-	}
-
-	if fileType == "file" {
-		// Open the file.
-		file, err := client.Open(path)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		reverter.Add(func() { _ = file.Close() })
-
-		// Setup cleanup logic.
-		cleanup := reverter.Clone()
-		reverter.Success()
-
-		// Make a file response struct.
-		files := make([]response.FileResponseEntry, 1)
-		files[0].Identifier = filepath.Base(path)
-		files[0].Filename = filepath.Base(path)
-		files[0].File = file
-		files[0].FileSize = stat.Size()
-		files[0].FileModified = stat.ModTime()
-		files[0].Cleanup = func() {
-			cleanup.Fail()
-		}
-
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileRetrieved.Event(inst, logger.Ctx{"path": path}))
-		return response.FileResponse(r, files, headers)
-	} else if fileType == "symlink" {
-		// Find symlink target.
-		target, err := client.ReadLink(path)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		// If not an absolute symlink, need to mangle to something
-		// relative to the source path. This is required because there
-		// is no sftp function to get the final target path and RealPath doesn't
-		// allow specifying the path to resolve from.
-		if !strings.HasPrefix(target, "/") {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-
-		// Convert to absolute path.
-		target, err = client.RealPath(target)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		// Make a file response struct.
-		files := make([]response.FileResponseEntry, 1)
-		files[0].Identifier = filepath.Base(path)
-		files[0].Filename = filepath.Base(path)
-		files[0].File = bytes.NewReader([]byte(target))
-		files[0].FileModified = time.Now()
-		files[0].FileSize = int64(len(target))
-
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileRetrieved.Event(inst, logger.Ctx{"path": path}))
-		return response.FileResponse(r, files, headers)
-	} else if fileType == "directory" {
-		dirEnts := []string{}
-
-		// List the directory.
-		entries, err := client.ReadDir(path)
-		if err != nil {
-			return response.SmartError(err)
-		}
-
-		for _, entry := range entries {
-			dirEnts = append(dirEnts, entry.Name())
-		}
-
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileRetrieved.Event(inst, logger.Ctx{"path": path}))
-		return response.SyncResponseHeaders(true, dirEnts, headers)
-	} else {
-		return response.InternalError(fmt.Errorf("Bad file type: %s", fileType))
-	}
+	return client, listing, nil
 }
 
 // swagger:operation HEAD /1.0/instances/{name}/files instances instance_files_head
@@ -324,46 +267,7 @@ func instanceFileHead(_ *state.State, inst instance.Instance, path string, _ *ht
 
 	reverter.Add(func() { _ = client.Close() })
 
-	// Get the file stats.
-	stat, err := client.Lstat(path)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
-	fileType := "file"
-	if stat.Mode().IsDir() {
-		fileType = "directory"
-	} else if stat.Mode()&os.ModeSymlink == os.ModeSymlink {
-		fileType = "symlink"
-	}
-
-	fs := stat.Sys().(*sftp.FileStat)
-
-	// Prepare the response.
-	headers := map[string]string{
-		"X-Incus-uid":      fmt.Sprintf("%d", fs.UID),
-		"X-Incus-gid":      fmt.Sprintf("%d", fs.GID),
-		"X-Incus-mode":     fmt.Sprintf("%04o", stat.Mode().Perm()),
-		"X-Incus-modified": stat.ModTime().UTC().String(),
-		"X-Incus-type":     fileType,
-	}
-
-	if fileType == "file" {
-		headers["Content-Type"] = "application/octet-stream"
-		headers["Content-Length"] = fmt.Sprintf("%d", stat.Size())
-	}
-
-	// Return an empty body (per RFC for HEAD).
-	return response.ManualResponse(func(w http.ResponseWriter) error {
-		// Set the headers.
-		for k, v := range headers {
-			w.Header().Set(k, v)
-		}
-
-		// Flush the connection.
-		w.WriteHeader(http.StatusOK)
-		return nil
-	})
+	return fileSFTPHead(client, path)
 }
 
 // swagger:operation POST /1.0/instances/{name}/files instances instance_files_post
@@ -441,6 +345,218 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 
 	defer func() { _ = client.Close() }()
 
+	return fileSFTPPost(client, path, r, func() {
+		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFilePushed.Event(inst, logger.Ctx{"path": path}))
+	})
+}
+
+// swagger:operation DELETE /1.0/instances/{name}/files instances instance_files_delete
+//
+//	Delete a file
+//
+//	Removes the file.
+//
+//	---
+//	produces:
+//	  - application/json
+//	parameters:
+//	  - in: query
+//	    name: path
+//	    description: Path to the file
+//	    type: string
+//	    example: default
+//	  - in: query
+//	    name: project
+//	    description: Project name
+//	    type: string
+//	    example: default
+//	  - in: header
+//	    name: X-Incus-force
+//	    description: Perform recursive deletion
+//	    schema:
+//	      type: boolean
+//	    example: true
+//	responses:
+//	  "200":
+//	    $ref: "#/responses/EmptySyncResponse"
+//	  "400":
+//	    $ref: "#/responses/BadRequest"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "404":
+//	    $ref: "#/responses/NotFound"
+//	  "500":
+//	    $ref: "#/responses/InternalServerError"
+func instanceFileDelete(s *state.State, inst instance.Instance, path string, r *http.Request) response.Response {
+	// Get a SFTP client.
+	client, err := inst.FileSFTP()
+	if err != nil {
+		return response.InternalError(err)
+	}
+
+	defer func() { _ = client.Close() }()
+
+	return fileSFTPDelete(client, path, r, func() {
+		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileDeleted.Event(inst, logger.Ctx{"path": path}))
+	})
+}
+
+func fileSFTPGet(client *sftp.Client, listing *sftpListingConn, path string, r *http.Request, reverter *revert.Reverter, onSuccess func()) response.Response {
+	// Get the file stats.
+	stat, err := client.Lstat(path)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	fileType := "file"
+	if stat.Mode().IsDir() {
+		fileType = "directory"
+	} else if stat.Mode()&os.ModeSymlink == os.ModeSymlink {
+		fileType = "symlink"
+	}
+
+	fileStat, ok := stat.Sys().(*sftp.FileStat)
+	if !ok {
+		return response.InternalError(fmt.Errorf("Unexpected stat type %T", stat.Sys()))
+	}
+
+	// Prepare the response.
+	headers := map[string]string{
+		"X-Incus-uid":      fmt.Sprintf("%d", fileStat.UID),
+		"X-Incus-gid":      fmt.Sprintf("%d", fileStat.GID),
+		"X-Incus-mode":     fmt.Sprintf("%04o", stat.Mode().Perm()),
+		"X-Incus-modified": stat.ModTime().UTC().String(),
+		"X-Incus-type":     fileType,
+	}
+
+	switch fileType {
+	case "file":
+		// Open the file.
+		file, err := client.Open(path)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		reverter.Add(func() { _ = file.Close() })
+
+		// Setup cleanup logic.
+		cleanup := reverter.Clone()
+		reverter.Success()
+
+		// Make a file response struct.
+		files := make([]response.FileResponseEntry, 1)
+		files[0].Identifier = filepath.Base(path)
+		files[0].Filename = filepath.Base(path)
+		files[0].File = file
+		files[0].FileSize = stat.Size()
+		files[0].FileModified = stat.ModTime()
+		files[0].Cleanup = func() {
+			cleanup.Fail()
+		}
+
+		onSuccess()
+		return response.FileResponse(r, files, headers)
+	case "symlink":
+		// Find symlink target.
+		target, err := client.ReadLink(path)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// If not an absolute symlink, need to mangle to something
+		// relative to the source path. This is required because there
+		// is no sftp function to get the final target path and RealPath doesn't
+		// allow specifying the path to resolve from.
+		if !strings.HasPrefix(target, "/") {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+
+		// Convert to absolute path.
+		target, err = client.RealPath(target)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// Make a file response struct.
+		files := make([]response.FileResponseEntry, 1)
+		files[0].Identifier = filepath.Base(path)
+		files[0].Filename = filepath.Base(path)
+		files[0].File = bytes.NewReader([]byte(target))
+		files[0].FileModified = time.Now()
+		files[0].FileSize = int64(len(target))
+
+		onSuccess()
+		return response.FileResponse(r, files, headers)
+	case "directory":
+		dirEnts := []string{}
+
+		// List the directory, the instance decides how long it is.
+		listing.remaining.Store(32 * 1024 * 1024)
+		listing.listing.Store(true)
+		entries, err := client.ReadDirContext(r.Context(), path)
+		listing.listing.Store(false)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		for _, entry := range entries {
+			dirEnts = append(dirEnts, entry.Name())
+		}
+
+		onSuccess()
+		return response.SyncResponseHeaders(true, dirEnts, headers)
+	}
+
+	return response.InternalError(fmt.Errorf("Bad file type: %s", fileType))
+}
+
+func fileSFTPHead(client *sftp.Client, path string) response.Response {
+	// Get the file stats.
+	stat, err := client.Lstat(path)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
+	fileType := "file"
+	if stat.Mode().IsDir() {
+		fileType = "directory"
+	} else if stat.Mode()&os.ModeSymlink == os.ModeSymlink {
+		fileType = "symlink"
+	}
+
+	fileStat, ok := stat.Sys().(*sftp.FileStat)
+	if !ok {
+		return response.InternalError(fmt.Errorf("Unexpected stat type %T", stat.Sys()))
+	}
+
+	// Prepare the response.
+	headers := map[string]string{
+		"X-Incus-uid":      fmt.Sprintf("%d", fileStat.UID),
+		"X-Incus-gid":      fmt.Sprintf("%d", fileStat.GID),
+		"X-Incus-mode":     fmt.Sprintf("%04o", stat.Mode().Perm()),
+		"X-Incus-modified": stat.ModTime().UTC().String(),
+		"X-Incus-type":     fileType,
+	}
+
+	if fileType == "file" {
+		headers["Content-Type"] = "application/octet-stream"
+		headers["Content-Length"] = fmt.Sprintf("%d", stat.Size())
+	}
+
+	// Return an empty body (per RFC for HEAD).
+	return response.ManualResponse(func(w http.ResponseWriter) error {
+		// Set the headers.
+		for k, v := range headers {
+			w.Header().Set(k, v)
+		}
+
+		// Flush the connection.
+		w.WriteHeader(http.StatusOK)
+		return nil
+	})
+}
+
+func fileSFTPPost(client *sftp.Client, path string, r *http.Request, onSuccess func()) response.Response {
 	// Extract file ownership and mode from headers
 	uid, gid, mode, type_, write := api.ParseFileHeaders(r.Header)
 
@@ -449,7 +565,7 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 	}
 
 	// Check if the file already exists.
-	_, err = client.Stat(path)
+	_, err := client.Stat(path)
 	exists := err == nil
 
 	if type_ == "file" {
@@ -497,13 +613,17 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 			}
 		}
 
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFilePushed.Event(inst, logger.Ctx{"path": path}))
+		onSuccess()
 		return response.EmptySyncResponse
 	} else if type_ == "symlink" {
-		// Figure out target.
-		target, err := io.ReadAll(r.Body)
+		// Figure out target, bounded to the maximum symlink length.
+		target, err := io.ReadAll(io.LimitReader(r.Body, 4097))
 		if err != nil {
 			return response.InternalError(err)
+		}
+
+		if len(target) > 4096 {
+			return response.BadRequest(errors.New("Symlink target is too long"))
 		}
 
 		// Check if already setup.
@@ -518,7 +638,7 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 			return response.SmartError(err)
 		}
 
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFilePushed.Event(inst, logger.Ctx{"path": path}))
+		onSuccess()
 		return response.EmptySyncResponse
 	} else if type_ == "directory" {
 		// Check if it already exists.
@@ -551,59 +671,28 @@ func instanceFilePost(s *state.State, inst instance.Instance, path string, r *ht
 			}
 		}
 
-		s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFilePushed.Event(inst, logger.Ctx{"path": path}))
+		onSuccess()
 		return response.EmptySyncResponse
 	} else {
 		return response.BadRequest(fmt.Errorf("Bad file type: %s", type_))
 	}
 }
 
-// swagger:operation DELETE /1.0/instances/{name}/files instances instance_files_delete
-//
-//	Delete a file
-//
-//	Removes the file.
-//
-//	---
-//	produces:
-//	  - application/json
-//	parameters:
-//	  - in: query
-//	    name: path
-//	    description: Path to the file
-//	    type: string
-//	    example: default
-//	  - in: query
-//	    name: project
-//	    description: Project name
-//	    type: string
-//	    example: default
-//	responses:
-//	  "200":
-//	    $ref: "#/responses/EmptySyncResponse"
-//	  "400":
-//	    $ref: "#/responses/BadRequest"
-//	  "403":
-//	    $ref: "#/responses/Forbidden"
-//	  "404":
-//	    $ref: "#/responses/NotFound"
-//	  "500":
-//	    $ref: "#/responses/InternalServerError"
-func instanceFileDelete(s *state.State, inst instance.Instance, path string, _ *http.Request) response.Response {
-	// Get a SFTP client.
-	client, err := inst.FileSFTP()
-	if err != nil {
-		return response.InternalError(err)
+func fileSFTPDelete(client *sftp.Client, path string, r *http.Request, onSuccess func()) response.Response {
+	if util.IsFalseOrEmpty(r.Header.Get("X-Incus-force")) {
+		// Delete the file.
+		err := client.Remove(path)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	} else {
+		// Delete the tree.
+		err := client.RemoveAll(path)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
-	defer func() { _ = client.Close() }()
-
-	// Delete the file.
-	err = client.Remove(path)
-	if err != nil {
-		return response.SmartError(err)
-	}
-
-	s.Events.SendLifecycle(inst.Project().Name, lifecycle.InstanceFileDeleted.Event(inst, logger.Ctx{"path": path}))
+	onSuccess()
 	return response.EmptySyncResponse
 }

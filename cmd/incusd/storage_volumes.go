@@ -37,6 +37,7 @@ import (
 	"github.com/lxc/incus/v6/internal/server/response"
 	"github.com/lxc/incus/v6/internal/server/state"
 	storagePools "github.com/lxc/incus/v6/internal/server/storage"
+	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
 	localUtil "github.com/lxc/incus/v6/internal/server/util"
 	internalUtil "github.com/lxc/incus/v6/internal/util"
 	"github.com/lxc/incus/v6/internal/version"
@@ -53,14 +54,14 @@ var storagePoolVolumesCmd = APIEndpoint{
 	Path: "storage-pools/{poolName}/volumes",
 
 	Get:  APIEndpointAction{Handler: storagePoolVolumesGet, AccessHandler: allowAuthenticated},
-	Post: APIEndpointAction{Handler: storagePoolVolumesPost, AccessHandler: allowPermission(auth.ObjectTypeProject, auth.EntitlementCanCreateStorageVolumes)},
+	Post: APIEndpointAction{Handler: storagePoolVolumesPost, AccessHandler: allowPermission(auth.ObjectTypeProject, auth.EntitlementCanCreateStorageVolumes), LargeRequest: true},
 }
 
 var storagePoolVolumesTypeCmd = APIEndpoint{
 	Path: "storage-pools/{poolName}/volumes/{type}",
 
 	Get:  APIEndpointAction{Handler: storagePoolVolumesGet, AccessHandler: allowAuthenticated},
-	Post: APIEndpointAction{Handler: storagePoolVolumesPost, AccessHandler: allowPermission(auth.ObjectTypeProject, auth.EntitlementCanCreateStorageVolumes)},
+	Post: APIEndpointAction{Handler: storagePoolVolumesPost, AccessHandler: allowPermission(auth.ObjectTypeProject, auth.EntitlementCanCreateStorageVolumes), LargeRequest: true},
 }
 
 var storagePoolVolumeTypeCmd = APIEndpoint{
@@ -77,6 +78,41 @@ var storagePoolVolumeTypeSFTPCmd = APIEndpoint{
 	Path: "storage-pools/{poolName}/volumes/{type}/{volumeName}/sftp",
 
 	Get: APIEndpointAction{Handler: storagePoolVolumeTypeSFTPHandler, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanConnectSFTP, "poolName", "type", "volumeName", "location")},
+}
+
+var storagePoolVolumeTypeFileCmd = APIEndpoint{
+	Path: "storage-pools/{poolName}/volumes/{type}/{volumeName}/files",
+
+	Delete: APIEndpointAction{Handler: storagePoolVolumeTypeFileHandler, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanAccessFiles, "poolName", "type", "volumeName", "location")},
+	Get:    APIEndpointAction{Handler: storagePoolVolumeTypeFileHandler, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanAccessFiles, "poolName", "type", "volumeName", "location")},
+	Head:   APIEndpointAction{Handler: storagePoolVolumeTypeFileHandler, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanAccessFiles, "poolName", "type", "volumeName", "location")},
+	Post:   APIEndpointAction{Handler: storagePoolVolumeTypeFileHandler, AccessHandler: allowPermission(auth.ObjectTypeStorageVolume, auth.EntitlementCanAccessFiles, "poolName", "type", "volumeName", "location"), LargeRequest: true},
+}
+
+// storageVolumeAuthLocation returns the location used in a volume's authorization object.
+func storageVolumeAuthLocation(ctx context.Context, s *state.State, poolName string, projectName string, volumeName string, volumeType int) string {
+	// The location is only relevant in clusters.
+	if !s.ServerClustered {
+		return ""
+	}
+
+	var nodes []db.NodeInfo
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		if err != nil {
+			return err
+		}
+
+		nodes, err = tx.GetStorageVolumeNodes(ctx, poolID, projectName, volumeName, volumeType)
+
+		return err
+	})
+	if err != nil || len(nodes) != 1 {
+		return ""
+	}
+
+	return nodes[0].Name
 }
 
 // swagger:operation GET /1.0/storage-pools/{poolName}/volumes storage storage_pool_volumes_get
@@ -296,6 +332,55 @@ var storagePoolVolumeTypeSFTPCmd = APIEndpoint{
 //	    $ref: "#/responses/Forbidden"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
+
+// swagger:operation GET /1.0/storage-pools/{poolName}/volumes/{type}?recursion=2 storage storage_pool_volumes_type_get_recursion2
+//
+//	Get the storage volumes with all details
+//
+//	Returns a list of storage volumes (structs) including all details (type specific endpoint).
+//
+//	---
+//	produces:
+//	  - application/json
+//	parameters:
+//	  - in: query
+//	    name: project
+//	    description: Project name
+//	    type: string
+//	    example: default
+//	  - in: query
+//	    name: target
+//	    description: Cluster member name
+//	    type: string
+//	    example: server01
+//	responses:
+//	  "200":
+//	    description: API endpoints
+//	    schema:
+//	      type: object
+//	      description: Sync response
+//	      properties:
+//	        type:
+//	          type: string
+//	          description: Response type
+//	          example: sync
+//	        status:
+//	          type: string
+//	          description: Status description
+//	          example: Success
+//	        status_code:
+//	          type: integer
+//	          description: Status code
+//	          example: 200
+//	        metadata:
+//	          type: array
+//	          description: List of storage volumes
+//	          items:
+//	            $ref: "#/definitions/StorageVolumeFull"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "500":
+//	    $ref: "#/responses/InternalServerError"
 func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
@@ -464,7 +549,14 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
-	if localUtil.IsRecursionRequest(r) {
+	recursionStr := r.FormValue("recursion")
+
+	recursion, err := strconv.Atoi(recursionStr)
+	if err != nil {
+		recursion = 0
+	}
+
+	if recursion > 0 {
 		volumes := make([]*api.StorageVolume, 0, len(dbVolumes))
 		for _, dbVol := range dbVolumes {
 			vol := &dbVol.StorageVolume
@@ -474,7 +566,11 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 				location = vol.Location
 			}
 
-			volumeName, _, _ := api.GetParentAndSnapshotName(vol.Name)
+			volumeName, snapName, _ := api.GetParentAndSnapshotName(vol.Name)
+			if snapName != "" {
+				continue
+			}
+
 			if !userHasPermission(auth.ObjectStorageVolume(vol.Project, poolName, dbVol.Type, volumeName, location)) {
 				continue
 			}
@@ -492,12 +588,57 @@ func storagePoolVolumesGet(d *Daemon, r *http.Request) response.Response {
 			volumes = append(volumes, vol)
 		}
 
+		if recursion == 2 {
+			volumesFull := make([]*api.StorageVolumeFull, 0, len(volumes))
+
+			for _, vol := range volumes {
+				if s.ServerClustered && !pool.Driver().Info().Remote && vol.Location != "" && vol.Location != s.ServerName {
+					// Get the remote address.
+					var volNode db.NodeInfo
+
+					err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+						volNode, err = tx.GetNodeByName(ctx, vol.Location)
+						return err
+					})
+					if err != nil {
+						return response.InternalError(fmt.Errorf("Failed getting cluster member info for %q: %w", vol.Location, err))
+					}
+
+					client, err := cluster.Connect(volNode.Address, s.Endpoints.NetworkCert(), s.ServerCert(), r, false)
+					if err != nil {
+						return response.InternalError(err)
+					}
+
+					fullVol, _, err := client.UseTarget(vol.Location).UseProject(vol.Project).GetStoragePoolVolumeFull(poolName, vol.Type, vol.Name)
+					if err != nil {
+						return response.InternalError(err)
+					}
+
+					volumesFull = append(volumesFull, fullVol)
+					continue
+				}
+
+				// Handle local volumes.
+				fullVol, err := getVolumeFull(r.Context(), s, poolName, *vol)
+				if err != nil {
+					return response.InternalError(err)
+				}
+
+				volumesFull = append(volumesFull, fullVol)
+			}
+
+			return response.SyncResponse(true, volumesFull)
+		}
+
 		return response.SyncResponse(true, volumes)
 	}
 
 	urls := make([]string, 0, len(dbVolumes))
 	for _, dbVol := range dbVolumes {
-		volumeName, _, _ := api.GetParentAndSnapshotName(dbVol.Name)
+		volumeName, snapName, _ := api.GetParentAndSnapshotName(dbVol.Name)
+		if snapName != "" {
+			continue
+		}
 
 		var location string
 		if s.ServerClustered && !pool.Driver().Info().Remote {
@@ -644,7 +785,19 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	// Authorize against the project the volume is actually created in.
+	err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectProject(projectName), auth.EntitlementCanCreateStorageVolumes)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	resp := forwardedResponseIfTargetIsRemote(s, r)
+	if resp != nil {
+		return resp
+	}
+
+	// Local volumes live on this member, so the project must be allowed to use it.
+	resp = storagePoolMemberAllowed(s, r, poolName, projectName)
 	if resp != nil {
 		return resp
 	}
@@ -660,8 +813,8 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 
 	req := api.StorageVolumesPost{}
 
-	// Parse the request.
-	err = json.NewDecoder(r.Body).Decode(&req)
+	// Parse the request, applying the usual size limit to the JSON body.
+	err = json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1024*1024)).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -725,6 +878,27 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return response.Conflict(errors.New("Volume by that name already exists"))
 	}
 
+	// A refresh overwrites the existing volume, which requires edit access to it.
+	if dbVolume != nil {
+		var location string
+
+		if s.ServerClustered {
+			pool, err := storagePools.LoadByName(s, poolName)
+			if err != nil {
+				return response.SmartError(err)
+			}
+
+			if !pool.Driver().Info().Remote {
+				location = dbVolume.Location
+			}
+		}
+
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(projectName, poolName, db.StoragePoolVolumeTypeNameCustom, req.Name, location), auth.EntitlementCanEdit)
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	// Check if we need to switch to migration
 	serverName := s.ServerName
 	var nodeAddress string
@@ -751,10 +925,45 @@ func storagePoolVolumesPost(d *Daemon, r *http.Request) response.Response {
 		return clusterCopyCustomVolumeInternal(s, r, nodeAddress, projectName, poolName, &req)
 	}
 
+	// A request with a source volume is a copy even when the source type is omitted.
+	if req.Source.Type == "" && req.Source.Name != "" {
+		req.Source.Type = "copy"
+	}
+
 	switch req.Source.Type {
 	case "":
 		return doVolumeCreateOrCopy(s, r, request.ProjectParam(r), projectName, poolName, &req)
 	case "copy":
+		// Check that the caller is allowed to view the source volume.
+		srcProjectName := projectName
+		if req.Source.Project != "" {
+			srcProjectName, err = project.StorageVolumeProject(s.DB.Cluster, req.Source.Project, db.StoragePoolVolumeTypeCustom)
+			if err != nil {
+				return response.SmartError(err)
+			}
+		}
+
+		srcPoolName := req.Source.Pool
+		if srcPoolName == "" {
+			srcPoolName = poolName
+		}
+
+		err = s.Authorizer.CheckPermission(r.Context(), r, auth.ObjectStorageVolume(srcProjectName, srcPoolName, db.StoragePoolVolumeTypeNameCustom, req.Source.Name, req.Source.Location), auth.EntitlementCanView)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// Neither side of the copy may be a volume holding the daemon's data.
+		err = storagePoolVolumeUsedByDaemon(s, srcProjectName, srcPoolName, req.Source.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		err = storagePoolVolumeUsedByDaemon(s, projectName, poolName, req.Name)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		if dbVolume != nil {
 			return doCustomVolumeRefresh(s, r, request.ProjectParam(r), projectName, poolName, &req)
 		}
@@ -1089,6 +1298,11 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		return response.SmartError(err)
 	}
 
+	err = storagePoolVolumeUsedByDaemon(s, projectName, srcPoolName, volumeName)
+	if err != nil {
+		return response.SmartError(err)
+	}
+
 	targetProjectName := projectName
 	if req.Project != "" {
 		targetProjectName, err = project.StorageVolumeProject(s.DB.Cluster, req.Project, db.StoragePoolVolumeTypeCustom)
@@ -1253,7 +1467,7 @@ func storagePoolVolumePost(d *Daemon, r *http.Request) response.Response {
 		}
 
 		run := func(op *operations.Operation) error {
-			return migrateStorageVolume(s, r, volumeName, srcPoolName, targetMemberInfo.Name, targetProjectName, req, op)
+			return migrateStorageVolume(s, r, volumeName, srcPoolName, targetMemberInfo.Name, projectName, req, op)
 		}
 
 		resources := map[string][]api.URL{}
@@ -1454,7 +1668,12 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 			return fmt.Errorf("Failed to connect to destination server %q: %w", newMember.Address, err)
 		}
 
-		dest = dest.UseTarget(newMember.Name).UseProject(srcProjectName)
+		// The volume is created in the requested project, defaulting to the source project.
+		if newProjectName == "" {
+			newProjectName = srcProjectName
+		}
+
+		dest = dest.UseTarget(newMember.Name).UseProject(newProjectName)
 
 		resources := map[string][]api.URL{}
 		resources["storage_volumes"] = []api.URL{*api.NewURL().Path(version.APIVersion, "storage-pools", srcPool.Name(), "volumes", "custom", srcVolumeName)}
@@ -1525,6 +1744,15 @@ func storageVolumePostClusteringMigrate(s *state.State, r *http.Request, srcPool
 
 // storagePoolVolumeTypePostMigration handles volume migration type POST requests.
 func storagePoolVolumeTypePostMigration(state *state.State, r *http.Request, requestProjectName string, projectName string, poolName string, volumeName string, req api.StorageVolumePost) response.Response {
+	if req.Target != nil {
+		err := state.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.AllowMigrationTarget(tx, requestProjectName)
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	ws, err := newStorageMigrationSource(req.VolumeOnly, req.Target)
 	if err != nil {
 		return response.InternalError(err)
@@ -1611,6 +1839,16 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 		return response.SmartError(err)
 	}
 
+	// The volume stays on its member, so the target project must be allowed to use it.
+	if s.ServerClustered && vol.Location != "" {
+		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			return project.CheckMemberAllowed(ctx, tx, projectName, vol.Location)
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+	}
+
 	run := func(op *operations.Operation) error {
 		reverter := revert.New()
 		defer reverter.Fail()
@@ -1694,6 +1932,52 @@ func storagePoolVolumeTypePostMove(s *state.State, r *http.Request, poolName str
 //	    $ref: "#/responses/Forbidden"
 //	  "500":
 //	    $ref: "#/responses/InternalServerError"
+
+// swagger:operation GET /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}?recursion=1 storage storage_pool_volume_type_get_recursion1
+//
+//	Get the full storage volume details
+//
+//	Gets a specific storage volume with all details (backups, snapshots and state0..
+//
+//	---
+//	produces:
+//	  - application/json
+//	parameters:
+//	  - in: query
+//	    name: project
+//	    description: Project name
+//	    type: string
+//	    example: default
+//	  - in: query
+//	    name: target
+//	    description: Cluster member name
+//	    type: string
+//	    example: server01
+//	responses:
+//	  "200":
+//	    description: Storage volume
+//	    schema:
+//	      type: object
+//	      description: Sync response
+//	      properties:
+//	        type:
+//	          type: string
+//	          description: Response type
+//	          example: sync
+//	        status:
+//	          type: string
+//	          description: Status description
+//	          example: Success
+//	        status_code:
+//	          type: integer
+//	          description: Status code
+//	          example: 200
+//	        metadata:
+//	          $ref: "#/definitions/StorageVolumeFull"
+//	  "403":
+//	    $ref: "#/responses/Forbidden"
+//	  "500":
+//	    $ref: "#/responses/InternalServerError"
 func storagePoolVolumeGet(d *Daemon, r *http.Request) response.Response {
 	s := d.State()
 
@@ -1742,10 +2026,13 @@ func storagePoolVolumeGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	var dbVolume *db.StorageVolume
+	var poolID int64
 
 	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
 		// Get the ID of the storage pool the storage volume is supposed to be attached to.
-		poolID, err := tx.GetStoragePoolID(ctx, poolName)
+		poolID, err = tx.GetStoragePoolID(ctx, poolName)
 		if err != nil {
 			return err
 		}
@@ -1764,10 +2051,127 @@ func storagePoolVolumeGet(d *Daemon, r *http.Request) response.Response {
 	}
 
 	dbVolume.UsedBy = project.FilterUsedBy(s.Authorizer, r, volumeUsedBy)
-
 	etag := []any{volumeName, dbVolume.Type, dbVolume.Config}
 
+	// Prepare the response.
+	if localUtil.IsRecursionRequest(r) {
+		volFull, err := getVolumeFull(r.Context(), s, poolName, dbVolume.StorageVolume)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		return response.SyncResponseETag(true, volFull, etag)
+	}
+
 	return response.SyncResponseETag(true, dbVolume.StorageVolume, etag)
+}
+
+func getVolumeFull(ctx context.Context, s *state.State, poolName string, vol api.StorageVolume) (*api.StorageVolumeFull, error) {
+	// Convert the volume type name to our internal integer representation.
+	volType, err := storagePools.VolumeTypeNameToDBType(vol.Type)
+	if err != nil {
+		return nil, err
+	}
+
+	// Set the base object.
+	resp := api.StorageVolumeFull{
+		StorageVolume: vol,
+		Backups:       []api.StorageVolumeBackup{},
+	}
+
+	// Get the pool.
+	pool, err := storagePools.LoadByName(s, poolName)
+	if err != nil {
+		return nil, err
+	}
+
+	// Add all backups.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		volumeBackups, err := tx.GetStoragePoolVolumeBackups(ctx, vol.Project, vol.Name, pool.ID())
+		if err != nil {
+			return err
+		}
+
+		for _, entry := range volumeBackups {
+			resp.Backups = append(resp.Backups, *backup.NewVolumeBackup(s, vol.Project, poolName, vol.Name, entry.ID, entry.Name, entry.CreationDate, entry.ExpiryDate, entry.VolumeOnly, entry.OptimizedStorage).Render())
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Add all snapshots.
+	err = s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		volumeSnapshots, err := tx.GetLocalStoragePoolVolumeSnapshotsWithType(ctx, vol.Project, vol.Name, volType, pool.ID())
+		if err != nil {
+			return err
+		}
+
+		for _, entry := range volumeSnapshots {
+			_, snapName, _ := api.GetParentAndSnapshotName(entry.Name)
+
+			snap := api.StorageVolumeSnapshot{}
+			snap.Config = entry.Config
+			snap.Description = entry.Description
+			snap.Name = snapName
+			snap.CreatedAt = entry.CreationDate
+			if entry.ExpiryDate.Unix() > 0 {
+				snap.ExpiresAt = &entry.ExpiryDate
+			}
+
+			resp.Snapshots = append(resp.Snapshots, snap)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Add the state.
+	var usage *storagePools.VolumeUsage
+
+	switch volType {
+	case db.StoragePoolVolumeTypeCustom:
+		usage, err = pool.GetCustomVolumeUsage(vol.Project, vol.Name)
+		if err != nil && !errors.Is(err, storageDrivers.ErrNotSupported) {
+			return nil, err
+		}
+
+	case db.StoragePoolVolumeTypeContainer, db.StoragePoolVolumeTypeVM:
+		inst, err := instance.LoadByProjectAndName(s, vol.Project, vol.Name)
+		if err != nil {
+			return nil, err
+		}
+
+		usage, err = pool.GetInstanceUsage(inst)
+		if err != nil && !errors.Is(err, storageDrivers.ErrNotSupported) {
+			return nil, err
+		}
+
+	default:
+	}
+
+	volState := api.StorageVolumeState{}
+	if usage != nil {
+		volState.Usage = &api.StorageVolumeStateUsage{}
+
+		// Only fill 'used' field if receiving a valid value.
+		if usage.Used >= 0 {
+			volState.Usage.Used = uint64(usage.Used)
+		}
+
+		// Only fill 'total' field if receiving a valid value.
+		if usage.Total >= 0 {
+			volState.Usage.Total = usage.Total
+		}
+	}
+
+	resp.State = &volState
+
+	return &resp, nil
 }
 
 // swagger:operation PUT /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName} storage storage_pool_volume_type_put
@@ -2233,6 +2637,12 @@ func createStoragePoolVolumeFromISO(s *state.State, r *http.Request, requestProj
 		return response.BadRequest(errors.New("Missing volume name"))
 	}
 
+	// Validate the volume name to avoid path traversal when used as a path segment.
+	err := validate.IsAPIName(volName, false)
+	if err != nil {
+		return response.BadRequest(fmt.Errorf("Invalid volume name: %w", err))
+	}
+
 	// Create isos directory if needed.
 	if !util.PathExists(internalUtil.VarPath("isos")) {
 		err := os.MkdirAll(internalUtil.VarPath("isos"), 0o644)
@@ -2250,8 +2660,23 @@ func createStoragePoolVolumeFromISO(s *state.State, r *http.Request, requestProj
 	defer func() { _ = os.Remove(isoFile.Name()) }()
 	reverter.Add(func() { _ = isoFile.Close() })
 
+	// Get disk budget for the project if any.
+	var budget int64
+
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		budget, err = project.GetSpaceBudget(tx, projectName)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		return response.InternalError(err)
+	}
+
 	// Stream uploaded ISO data into temporary file.
-	size, err := io.Copy(isoFile, data)
+	size, err := io.Copy(internalIO.NewQuotaWriter(isoFile, budget), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -2303,8 +2728,23 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	defer func() { _ = os.Remove(backupFile.Name()) }()
 	reverter.Add(func() { _ = backupFile.Close() })
 
+	// Get disk budget for the project if any.
+	var budget int64
+
+	err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+		budget, err = project.GetSpaceBudget(tx, projectName)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	})
+	if err != nil {
+		return response.InternalError(err)
+	}
+
 	// Stream uploaded backup data into temporary file.
-	_, err = io.Copy(backupFile, data)
+	_, err = io.Copy(internalIO.NewQuotaWriter(backupFile, budget), data)
 	if err != nil {
 		return response.InternalError(err)
 	}
@@ -2332,8 +2772,8 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 
 		defer func() { _ = os.Remove(tarFile.Name()) }()
 
-		// Decompress to tarFile temporary file.
-		err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, tarFile)
+		// Decompress to tarFile temporary file, within the project's disk budget.
+		err = backupDecompress(decomArgs, tarFile, budget)
 		if err != nil {
 			return response.InternalError(err)
 		}
@@ -2353,7 +2793,7 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	}
 
 	logger.Debug("Reading backup file info")
-	bInfo, err := backup.GetInfo(backupFile, s.OS, backupFile.Name())
+	bInfo, err := backup.GetInfo(backupFile, s.OS, backupFile.Name(), budget)
 	if err != nil {
 		return response.BadRequest(err)
 	}
@@ -2368,6 +2808,19 @@ func createStoragePoolVolumeFromBackup(s *state.State, r *http.Request, requestP
 	// Override volume name.
 	if volName != "" {
 		bInfo.Name = volName
+	}
+
+	// Validate the volume and snapshot names to avoid path traversal when used as path segments.
+	err = validate.IsAPIName(bInfo.Name, false)
+	if err != nil {
+		return response.BadRequest(fmt.Errorf("Invalid volume name: %w", err))
+	}
+
+	for _, snapName := range bInfo.Snapshots {
+		err = validate.IsAPIName(snapName, false)
+		if err != nil {
+			return response.BadRequest(fmt.Errorf("Invalid snapshot name: %w", err))
+		}
 	}
 
 	logger.Debug("Backup file info loaded", logger.Ctx{

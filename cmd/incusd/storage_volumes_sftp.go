@@ -1,27 +1,23 @@
 package main
 
 import (
-	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"slices"
 
 	"github.com/gorilla/mux"
-	"github.com/pkg/sftp"
 
+	incus "github.com/lxc/incus/v6/client"
 	"github.com/lxc/incus/v6/internal/server/cluster"
-	"github.com/lxc/incus/v6/internal/server/operations"
+	"github.com/lxc/incus/v6/internal/server/db"
 	"github.com/lxc/incus/v6/internal/server/project"
 	"github.com/lxc/incus/v6/internal/server/request"
 	"github.com/lxc/incus/v6/internal/server/response"
 	storagePools "github.com/lxc/incus/v6/internal/server/storage"
 	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
 	"github.com/lxc/incus/v6/shared/api"
-	"github.com/lxc/incus/v6/shared/logger"
 )
 
 // swagger:operation GET /1.0/storage-pools/{poolName}/volumes/{type}/{volumeName}/sftp storage storage_pool_volume_type_sftp_get
@@ -76,8 +72,8 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 		return response.BadRequest(err)
 	}
 
-	// Check that the storage volume type is valid.
-	if !slices.Contains(supportedVolumeTypes, volumeType) {
+	// Only custom volumes are served, so the type must match the authorized object.
+	if volumeType != db.StoragePoolVolumeTypeCustom {
 		return response.BadRequest(fmt.Errorf("Invalid storage volume type %q", volumeTypeName))
 	}
 
@@ -86,13 +82,27 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 		return response.SmartError(err)
 	}
 
-	// Redirect to correct server if needed.
-	var conn net.Conn
-
-	// Forward the request if the instance is remote.
-	client, err := cluster.ConnectIfVolumeIsRemote(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
+	err = storagePoolVolumeUsedByDaemon(s, volumeProjectName, poolName, volumeName)
 	if err != nil {
 		return response.SmartError(err)
+	}
+
+	// The permission was checked on the targeted member's volume, so only serve that one.
+	target := request.QueryParam(r, "target")
+	if target != "" && target != s.ServerName {
+		return response.BadRequest(errors.New("Targeting another cluster member isn't supported on this endpoint"))
+	}
+
+	// Redirect to correct server if needed.
+	var conn net.Conn
+	var client incus.InstanceServer
+
+	// Forward the request if the volume is remote.
+	if target == "" {
+		client, err = cluster.ConnectIfVolumeIsRemote(s, poolName, volumeProjectName, volumeName, volumeType, s.Endpoints.NetworkCert(), s.ServerCert(), r)
+		if err != nil {
+			return response.SmartError(err)
+		}
 	}
 
 	if client != nil {
@@ -106,46 +116,24 @@ func storagePoolVolumeTypeSFTPHandler(d *Daemon, r *http.Request) response.Respo
 			return response.SmartError(err)
 		}
 
+		volumeDB, err := storagePools.VolumeDBGet(pool, volumeProjectName, volumeName, storageDrivers.VolumeTypeCustom)
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// Only filesystem volumes have a file tree; the mount path of other content types holds the disk image.
+		if volumeDB.ContentType != db.StoragePoolVolumeContentTypeNameFS {
+			return response.SmartError(api.StatusErrorf(http.StatusBadRequest, "Only filesystem volumes support file access"))
+		}
+
 		diskVolName := project.StorageVolume(volumeProjectName, volumeName)
-		vol := pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentTypeFS, diskVolName, nil)
+		vol := pool.GetVolume(storageDrivers.VolumeTypeCustom, storageDrivers.ContentTypeFS, diskVolName, volumeDB.Config)
 
-		serverConn, clientConn := net.Pipe()
-		conn = clientConn
-
-		go func() {
-			err := serveVolumeSFTP(context.Background(), vol, serverConn, nil)
-			if err != nil {
-				logger.Warn("volume‑SFTP server exited", logger.Ctx{
-					"pool": poolName,
-					"vol":  volumeName,
-					"err":  err,
-				})
-			}
-
-			_ = serverConn.Close()
-		}()
+		conn, err = vol.FileSFTPConn(d.State())
+		if err != nil {
+			return response.SmartError(api.StatusErrorf(http.StatusInternalServerError, "Failed getting storage volume SFTP connection: %v", err))
+		}
 	}
 
 	return response.SFTPResponse(r, conn)
-}
-
-// Serve the mounted volume over the pkg/sftp built‑in server.
-func serveVolumeSFTP(ctx context.Context, vol storageDrivers.Volume, conn net.Conn, op *operations.Operation) error {
-	return vol.MountTask(func(mountPath string, _ *operations.Operation) error {
-		srv, err := sftp.NewServer(
-			conn,
-			sftp.WithServerWorkingDirectory(mountPath),
-			sftp.WithDebug(os.Stderr),
-		)
-		if err != nil {
-			return err
-		}
-
-		err = srv.Serve()
-		if err != nil && err != io.EOF {
-			return err
-		}
-
-		return nil
-	}, nil)
 }

@@ -1,13 +1,16 @@
 package s3
 
 import (
+	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -16,6 +19,7 @@ import (
 	"github.com/lxc/incus/v6/internal/instancewriter"
 	"github.com/lxc/incus/v6/internal/server/backup"
 	"github.com/lxc/incus/v6/shared/logger"
+	localtls "github.com/lxc/incus/v6/shared/tls"
 	"github.com/lxc/incus/v6/shared/validate"
 )
 
@@ -24,14 +28,20 @@ type TransferManager struct {
 	s3URL     *url.URL
 	accessKey string
 	secretKey string
+
+	// serverCert is the certificate expected from the S3 endpoint.
+	// When set, it's pinned during the TLS handshake, otherwise verification is skipped.
+	serverCert *x509.Certificate
 }
 
 // NewTransferManager instantiates a new TransferManager struct.
-func NewTransferManager(s3URL *url.URL, accessKey string, secretKey string) TransferManager {
+// When serverCert is set, the endpoint's certificate is pinned against it.
+func NewTransferManager(s3URL *url.URL, accessKey string, secretKey string, serverCert *x509.Certificate) TransferManager {
 	return TransferManager{
-		s3URL:     s3URL,
-		accessKey: accessKey,
-		secretKey: secretKey,
+		s3URL:      s3URL,
+		accessKey:  accessKey,
+		secretKey:  secretKey,
+		serverCert: serverCert,
 	}
 }
 
@@ -117,7 +127,7 @@ func (t TransferManager) UploadAllFiles(bucketName string, srcData io.ReadSeeker
 	defer func() { _ = os.RemoveAll(mountPath) }()
 	logger.Debugf("Created temp mount path %s", mountPath)
 
-	tr, cancelFunc, err := backup.TarReader(srcData, nil, mountPath)
+	tr, cancelFunc, err := backup.TarReader(srcData, nil, mountPath, -1)
 	if err != nil {
 		return err
 	}
@@ -126,17 +136,21 @@ func (t TransferManager) UploadAllFiles(bucketName string, srcData io.ReadSeeker
 
 	for {
 		hdr, err := tr.Next()
-		if err == io.EOF {
-			break // End of archive.
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				// End of archive.
+				break
+			}
+
+			return err
 		}
 
-		// Skip index.yaml file
-		if hdr.Name == "backup/index.yaml" {
+		// Skip anything that's not in the bucket itself.
+		if !strings.HasPrefix(hdr.Name, "backup/bucket/") {
 			continue
 		}
 
-		// Skip directories because they are part of the key of an actual file
-		fileName := hdr.Name[len("backup/bucket/"):]
+		fileName := strings.TrimPrefix(hdr.Name, "backup/bucket/")
 
 		_, err = minioClient.PutObject(ctx, bucketName, fileName, tr, -1, minio.PutObjectOptions{})
 		if err != nil {
@@ -156,7 +170,7 @@ func (t TransferManager) getMinioClient() (*minio.Client, error) {
 			BucketLookup: bucketLookup,
 			Creds:        creds,
 			Secure:       true,
-			Transport:    getTransport(),
+			Transport:    getTransport(t.serverCert),
 		})
 	}
 
@@ -180,14 +194,32 @@ func (t TransferManager) isSecureEndpoint() bool {
 	return t.s3URL.Scheme == "https"
 }
 
-func getTransport() *http.Transport {
+func getTransport(serverCert *x509.Certificate) *http.Transport {
+	// Get a basic TLS configuration.
+	tlsConfig := localtls.InitTLSConfig()
+
+	// The endpoint uses a self-signed certificate with no usable server name, so the
+	// default chain validation is disabled and the certificate is pinned instead when known.
+	tlsConfig.InsecureSkipVerify = true
+
+	if serverCert != nil {
+		tlsConfig.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+			if len(rawCerts) < 1 {
+				return errors.New("Missing server certificate")
+			}
+
+			if !bytes.Equal(rawCerts[0], serverCert.Raw) {
+				return errors.New("Server certificate doesn't match expected certificate")
+			}
+
+			return nil
+		}
+	}
+
 	return &http.Transport{
 		MaxIdleConns:       10,
 		IdleConnTimeout:    30 * time.Second,
 		DisableCompression: true,
-		TLSClientConfig: &tls.Config{
-			InsecureSkipVerify: true,
-			MinVersion:         tls.VersionTLS12,
-		},
+		TLSClientConfig:    tlsConfig,
 	}
 }

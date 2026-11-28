@@ -8,6 +8,7 @@ import (
 
 	"github.com/lxc/incus/v6/internal/server/backup/config"
 	"github.com/lxc/incus/v6/internal/server/sys"
+	localUtil "github.com/lxc/incus/v6/internal/server/util"
 	"github.com/lxc/incus/v6/shared/api"
 )
 
@@ -56,8 +57,8 @@ type Info struct {
 	Config           *config.Config `json:"config,omitempty" yaml:"config,omitempty"`                     // Equivalent of backup.yaml but embedded in index for quick retrieval.
 }
 
-// GetInfo extracts backup information from a given ReadSeeker.
-func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
+// GetInfo extracts backup information from a given ReadSeeker, reading at most maxSize decompressed bytes.
+func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string, maxSize int64) (*Info, error) {
 	result := Info{}
 	hasIndexFile := false
 	hasOptimizedHeader := false
@@ -67,7 +68,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 	optimizedHeaderFalse := false
 
 	// Extract.
-	tr, cancelFunc, err := TarReader(r, sysOS, outputPath)
+	tr, cancelFunc, err := TarReader(r, sysOS, outputPath, maxSize)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +86,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 		}
 
 		if hdr.Name == backupIndexPath {
-			err = yaml.NewDecoder(tr).Decode(&result)
+			err = yaml.NewDecoder(localUtil.MaxBytesReader(tr, 1024*1024)).Decode(&result)
 			if err != nil {
 				return nil, err
 			}
@@ -113,7 +114,7 @@ func GetInfo(r io.ReadSeeker, sysOS *sys.OS, outputPath string) (*Info, error) {
 
 		// Load old backup data.
 		if result.Config == nil && hdr.Name == "backup/container/backup.yaml" {
-			err = yaml.NewDecoder(tr).Decode(&result.Config)
+			err = yaml.NewDecoder(localUtil.MaxBytesReader(tr, 1024*1024)).Decode(&result.Config)
 			if err != nil {
 				return nil, err
 			}

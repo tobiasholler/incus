@@ -315,6 +315,10 @@ __attribute__((constructor)) void init(void) {
 	__do_free char *cmdline = NULL;
 	int ret;
 
+	// Pin the C locale; Go's i18n init runs after entering the instance and glibc would otherwise load locale data from it.
+	if (setenv("LC_ALL", "C", 1) < 0)
+		_exit(232);
+
 	cmdline_buf = file_to_buf("/proc/self/cmdline", &cmdline_size);
 	if (!cmdline_buf)
 		_exit(232);
@@ -332,12 +336,14 @@ __attribute__((constructor)) void init(void) {
 	// Intercepts some subcommands
 	if (strcmp(cmdline_cur, "forkexec") == 0)
 		forkexec();
-	if (strcmp(cmdline_cur, "forkfile") == 0)
+	else if (strcmp(cmdline_cur, "forkfile") == 0)
 		forkfile();
 	else if (strcmp(cmdline_cur, "forksyscall") == 0)
 		forksyscall();
 	else if (strcmp(cmdline_cur, "forkmount") == 0)
 		forkmount();
+	else if (strcmp(cmdline_cur, "forkbpf") == 0)
+		forkbpf();
 	else if (strcmp(cmdline_cur, "forknet") == 0)
 		forknet();
 	else if (strcmp(cmdline_cur, "forkproxy") == 0)
@@ -350,7 +356,7 @@ __attribute__((constructor)) void init(void) {
 		ret = unshare(CLONE_NEWNS);
 		if (ret < 0) {
 			fprintf(stderr, "Failed unshare of mount namespace: %s\n", strerror(errno));
-			return;
+			_exit(1);
 		}
 	} else if (strncmp(cmdline_cur, "-", 1) == 0 || strcmp(cmdline_cur, "daemon") == 0)
 		checkfeature();

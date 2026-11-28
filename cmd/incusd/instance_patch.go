@@ -138,6 +138,12 @@ func instancePatch(d *Daemon, r *http.Request) response.Response {
 		}
 	}
 
+	// Check if description was passed
+	_, err = reqRaw.GetString("description")
+	if err != nil {
+		req.Description = c.Description()
+	}
+
 	// Check if ephemeral was passed
 	_, err = reqRaw.GetBool("ephemeral")
 	if err != nil {
@@ -176,6 +182,11 @@ func instancePatch(d *Daemon, r *http.Request) response.Response {
 				req.Devices[k] = v
 			}
 		}
+	}
+
+	err = checkAttachedAccess(s, r, projectName, req.Profiles, profileNames, req.Devices, c.LocalDevices().CloneNative())
+	if err != nil {
+		return response.SmartError(err)
 	}
 
 	// Check project limits.

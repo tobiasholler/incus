@@ -3,6 +3,7 @@ package incus
 import (
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,10 +27,12 @@ import (
 
 type ociInfo struct {
 	Alias        string
+	Source       string
 	Name         string    `json:"Name"`
 	Digest       string    `json:"Digest"`
 	Created      time.Time `json:"Created"`
 	Architecture string    `json:"Architecture"`
+	Layers       []string  `json:"Layers"`
 	LayersData   []struct {
 		Size int64 `json:"Size"`
 	} `json:"LayersData"`
@@ -169,7 +172,7 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 	imageTag := "latest"
 
 	stdout, err := r.runSkopeo(
-		"copy", info.Alias,
+		"copy", info.Source,
 		"--remove-signatures",
 		fmt.Sprintf("oci:%s:%s", filepath.Join(ociPath, "oci"), imageTag))
 	if err != nil {
@@ -182,7 +185,7 @@ func (r *ProtocolOCI) GetImageFile(fingerprint string, req ImageFileRequest) (*I
 		req.ProgressHandler(ioprogress.ProgressData{Text: "Unpacking the OCI image"})
 	}
 
-	err = unpackOCIImage(filepath.Join(ociPath, "oci"), imageTag, filepath.Join(ociPath, "image"))
+	err = r.unpackOCIImage(filepath.Join(ociPath, "oci"), imageTag, filepath.Join(ociPath, "image"), req.MaxUnpackedSize)
 	if err != nil {
 		logger.Debug("Error unpacking OCI image", logger.Ctx{"image": filepath.Join(ociPath, "oci"), "err": err})
 		return nil, err
@@ -395,6 +398,13 @@ func (r *ProtocolOCI) runSkopeo(action string, image string, args ...string) (st
 
 // GetImageAlias returns an existing alias as an ImageAliasesEntry struct.
 func (r *ProtocolOCI) GetImageAlias(name string) (*api.ImageAliasesEntry, string, error) {
+	// If image name is "IMAGE:TAG@HASH", drop ":TAG" so that skopeo uses the pinned hash instead.
+	imageWithoutHash, hash, hasHash := strings.Cut(name, "@")
+	if hasHash {
+		imageWithoutTag, _, _ := strings.Cut(imageWithoutHash, ":")
+		name = fmt.Sprintf("%s@%s", imageWithoutTag, hash)
+	}
+
 	// Get the image information from skopeo.
 	stdout, err := r.runSkopeo("inspect", name)
 	if err != nil {
@@ -409,8 +419,18 @@ func (r *ProtocolOCI) GetImageAlias(name string) (*api.ImageAliasesEntry, string
 		return nil, "", err
 	}
 
+	// Pin the copy to the manifest that was inspected.
+	if info.Digest == "" {
+		err = errors.New("OCI image has no manifest digest")
+		r.errors[name] = err
+
+		return nil, "", err
+	}
+
+	imageWithoutTag, _, _ := strings.Cut(imageWithoutHash, ":")
 	info.Alias = name
-	info.Digest = strings.Replace(info.Digest, "sha256:", "", 1)
+	info.Source = fmt.Sprintf("%s@%s", imageWithoutTag, info.Digest)
+	info.Digest = r.computeFingerprint(info.Digest, info.Layers)
 
 	archID, err := osarch.ArchitectureID(info.Architecture)
 	if err != nil {
@@ -470,4 +490,16 @@ func (r *ProtocolOCI) GetImageAliasArchitectures(imageType string, name string) 
 // ExportImage exports (copies) an image to a remote server.
 func (r *ProtocolOCI) ExportImage(_ string, _ api.ImageExportPost) (Operation, error) {
 	return nil, errors.New("Exporting images is not supported with OCI registry")
+}
+
+// computeFingerprint hashes the manifest digest and the layers, the latter differ per architecture.
+func (r *ProtocolOCI) computeFingerprint(digest string, layers []string) string {
+	h := sha256.New()
+	h.Write([]byte(digest))
+
+	for _, layer := range layers {
+		h.Write([]byte(layer))
+	}
+
+	return fmt.Sprintf("%x", h.Sum(nil))
 }

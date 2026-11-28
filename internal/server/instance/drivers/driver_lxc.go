@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +59,7 @@ import (
 	"github.com/lxc/incus/v6/internal/server/instance"
 	"github.com/lxc/incus/v6/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v6/internal/server/instance/operationlock"
+	"github.com/lxc/incus/v6/internal/server/ip"
 	"github.com/lxc/incus/v6/internal/server/lifecycle"
 	"github.com/lxc/incus/v6/internal/server/locking"
 	"github.com/lxc/incus/v6/internal/server/metrics"
@@ -70,7 +72,6 @@ import (
 	"github.com/lxc/incus/v6/internal/server/state"
 	storagePools "github.com/lxc/incus/v6/internal/server/storage"
 	storageDrivers "github.com/lxc/incus/v6/internal/server/storage/drivers"
-	"github.com/lxc/incus/v6/internal/server/template"
 	localUtil "github.com/lxc/incus/v6/internal/server/util"
 	internalUtil "github.com/lxc/incus/v6/internal/util"
 	"github.com/lxc/incus/v6/shared/api"
@@ -141,6 +142,11 @@ func lxcSetConfigItem(c *liblxc.Container, key string, value string) error {
 		if !liblxc.RuntimeLiblxcVersionAtLeast(liblxc.Version(), 2, 1, 0) {
 			return errors.New(`Process limits require liblxc >= 2.1`)
 		}
+	}
+
+	// The config file is line based, so a line break in the key or value would inject additional directives.
+	if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("Failed to set LXC config: %s: Key and value cannot contain line breaks", key)
 	}
 
 	err := c.SetConfigItem(key, value)
@@ -670,7 +676,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 
 	// Load the go-lxc struct
 	cname := project.Instance(d.Project().Name, d.Name())
-	cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+	cc, err := instance.NewLXCContainer(cname, d.state.OS.LxcPath)
 	if err != nil {
 		return nil, err
 	}
@@ -862,8 +868,8 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		}
 	}
 
-	// Configure devices cgroup
-	if d.IsPrivileged() && !d.state.OS.RunningInUserNS && d.state.OS.CGInfo.Supports(cgroup.Devices, cg) {
+	// Configure the devices cgroup for all containers so smuggled device nodes can't be opened.
+	if !d.state.OS.RunningInUserNS && d.state.OS.CGInfo.Supports(cgroup.Devices, cg) {
 		if d.state.OS.CGInfo.Layout == cgroup.CgroupsUnified {
 			err = lxcSetConfigItem(cc, "lxc.cgroup2.devices.deny", "a")
 		} else {
@@ -944,19 +950,19 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 	}
 
 	// Call the onstart hook on start.
-	err = lxcSetConfigItem(cc, "lxc.hook.pre-start", fmt.Sprintf("/proc/%d/exe callhook %s %s %s start", os.Getpid(), internalUtil.VarPath(""), strconv.Quote(d.Project().Name), strconv.Quote(d.Name())))
+	err = lxcSetConfigItem(cc, "lxc.hook.pre-start", fmt.Sprintf("/proc/%d/exe callhook %s %s %s start", os.Getpid(), internalUtil.VarPath(""), util.SingleQuote(d.Project().Name), util.SingleQuote(d.Name())))
 	if err != nil {
 		return nil, err
 	}
 
 	// Call the onstopns hook on stop but before namespaces are unmounted.
-	err = lxcSetConfigItem(cc, "lxc.hook.stop", fmt.Sprintf("%s callhook %s %s %s stopns", d.state.OS.ExecPath, internalUtil.VarPath(""), strconv.Quote(d.Project().Name), strconv.Quote(d.Name())))
+	err = lxcSetConfigItem(cc, "lxc.hook.stop", fmt.Sprintf("%s callhook %s %s %s stopns", d.state.OS.ExecPath, internalUtil.VarPath(""), util.SingleQuote(d.Project().Name), util.SingleQuote(d.Name())))
 	if err != nil {
 		return nil, err
 	}
 
 	// Call the onstop hook on stop.
-	err = lxcSetConfigItem(cc, "lxc.hook.post-stop", fmt.Sprintf("%s callhook %s %s %s stop", d.state.OS.ExecPath, internalUtil.VarPath(""), strconv.Quote(d.Project().Name), strconv.Quote(d.Name())))
+	err = lxcSetConfigItem(cc, "lxc.hook.post-stop", fmt.Sprintf("%s callhook %s %s %s stop", d.state.OS.ExecPath, internalUtil.VarPath(""), util.SingleQuote(d.Project().Name), util.SingleQuote(d.Name())))
 	if err != nil {
 		return nil, err
 	}
@@ -1017,6 +1023,19 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		_ = lxcSetConfigItem(cc, "lxc.apparmor.profile", "unconfined")
 	}
 
+	// Setup SELinux.
+	if d.state.OS.SELinuxAvailable && d.state.OS.SELinuxContextInstanceLXC != "" {
+		seContext, err := d.selinuxContext(d.state.OS.SELinuxContextInstanceLXC)
+		if err != nil {
+			return nil, err
+		}
+
+		err = lxcSetConfigItem(cc, "lxc.selinux.context", seContext)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	// Setup Seccomp if necessary
 	if seccomp.InstanceNeedsPolicy(d) {
 		err = lxcSetConfigItem(cc, "lxc.seccomp.profile", seccomp.ProfilePath(d))
@@ -1069,6 +1088,16 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		}
 	}
 
+	err = lxcSetConfigItem(cc, "lxc.environment", "CREDENTIALS_DIRECTORY=/dev/.incus-systemd-credentials")
+	if err != nil {
+		return nil, err
+	}
+
+	err = lxcSetConfigItem(cc, "lxc.mount.entry", fmt.Sprintf("%s dev/.incus-systemd-credentials none bind,ro,create=dir 0 0", filepath.Join(d.Path(), "credentials")))
+	if err != nil {
+		return nil, err
+	}
+
 	// Setup NVIDIA runtime
 	if util.IsTrue(d.expandedConfig["nvidia.runtime"]) {
 		hookDir := os.Getenv("INCUS_LXC_HOOK")
@@ -1105,7 +1134,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		}
 
 		nvidiaRequireCuda := d.expandedConfig["nvidia.require.cuda"]
-		if nvidiaRequireCuda == "" {
+		if nvidiaRequireCuda != "" {
 			err = lxcSetConfigItem(cc, "lxc.environment", fmt.Sprintf("NVIDIA_REQUIRE_CUDA=%s", nvidiaRequireCuda))
 			if err != nil {
 				return nil, err
@@ -1113,7 +1142,7 @@ func (d *lxc) initLXC(config bool) (*liblxc.Container, error) {
 		}
 
 		nvidiaRequireDriver := d.expandedConfig["nvidia.require.driver"]
-		if nvidiaRequireDriver == "" {
+		if nvidiaRequireDriver != "" {
 			err = lxcSetConfigItem(cc, "lxc.environment", fmt.Sprintf("NVIDIA_REQUIRE_DRIVER=%s", nvidiaRequireDriver))
 			if err != nil {
 				return nil, err
@@ -1383,7 +1412,14 @@ func (d *lxc) IdmappedStorage(fspath string, fstype string) idmap.StorageType {
 		}
 	}
 
-	if idmap.CanIdmapMount(fspath, fstype) {
+	supported, err := idmap.CanIdmapMount(fspath, fstype)
+	if err != nil {
+		// Don't record an answer the probe couldn't give.
+		d.logger.Warn("Failed to probe for idmapped mount support", logger.Ctx{"path": fspath, "err": err})
+		return mode
+	}
+
+	if supported {
 		// Use idmapped mounts.
 		mode = idmap.StorageTypeIdmapped
 	}
@@ -1467,7 +1503,7 @@ func (d *lxc) deviceStart(dev device.Device, instanceRunning bool) (*deviceConfi
 
 			// Attach network interface if requested.
 			if len(runConf.NetworkInterface) > 0 {
-				err = d.deviceAttachNIC(configCopy, runConf.NetworkInterface)
+				err = d.deviceAttachNIC(dev.Name(), configCopy, runConf.NetworkInterface)
 				if err != nil {
 					return nil, err
 				}
@@ -1528,8 +1564,8 @@ func (d *lxc) deviceAddCgroupRules(cgroups []deviceConfig.RunConfigItem) error {
 	}
 
 	for _, rule := range cgroups {
-		// Only apply devices cgroup rules if container is running privileged and host has devices cgroup controller.
-		if strings.HasPrefix(rule.Key, "devices.") && (!d.isCurrentlyPrivileged() || d.state.OS.RunningInUserNS || !d.state.OS.CGInfo.Supports(cgroup.Devices, cg)) {
+		// Devices cgroup rules need the host's devices cgroup controller.
+		if strings.HasPrefix(rule.Key, "devices.") && (d.state.OS.RunningInUserNS || !d.state.OS.CGInfo.Supports(cgroup.Devices, cg)) {
 			continue
 		}
 
@@ -1544,16 +1580,18 @@ func (d *lxc) deviceAddCgroupRules(cgroups []deviceConfig.RunConfigItem) error {
 }
 
 // deviceAttachNIC live attaches a NIC device to a container.
-func (d *lxc) deviceAttachNIC(configCopy map[string]string, netIF []deviceConfig.RunConfigItem) error {
-	devName := ""
+func (d *lxc) deviceAttachNIC(devName string, configCopy map[string]string, netIF []deviceConfig.RunConfigItem) error {
+	ctDevName := ""
+	connected := true
 	for _, dev := range netIF {
 		if dev.Key == "link" {
-			devName = dev.Value
-			break
+			ctDevName = dev.Value
+		} else if dev.Key == "connected" {
+			connected = util.IsTrueOrEmpty(dev.Value)
 		}
 	}
 
-	if devName == "" {
+	if ctDevName == "" {
 		return errors.New("Device didn't provide a link property to use")
 	}
 
@@ -1564,12 +1602,12 @@ func (d *lxc) deviceAttachNIC(configCopy map[string]string, netIF []deviceConfig
 	}
 
 	// Add the interface to the container.
-	err = cc.AttachInterface(devName, configCopy["name"])
+	err = cc.AttachInterface(ctDevName, configCopy["name"])
 	if err != nil {
-		return fmt.Errorf("Failed to attach interface: %s to %s: %w", devName, configCopy["name"], err)
+		return fmt.Errorf("Failed to attach interface: %s to %s: %w", ctDevName, configCopy["name"], err)
 	}
 
-	return nil
+	return d.setNICLink(devName, connected, true)
 }
 
 // deviceStop loads a new device and calls its Stop() function.
@@ -1645,7 +1683,7 @@ func (d *lxc) deviceDetachNIC(configCopy map[string]string, netIF []deviceConfig
 	if instanceRunning {
 		// For some reason, having network config confuses detach, so get our own go-lxc struct.
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := instance.NewLXCContainer(cname, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -1786,6 +1824,25 @@ func (d *lxc) DeviceEventHandler(runConf *deviceConfig.RunConfig) error {
 	// Add cgroup rules if requested.
 	if len(runConf.CGroups) > 0 {
 		err := d.deviceAddCgroupRules(runConf.CGroups)
+		if err != nil {
+			return err
+		}
+	}
+
+	// Handle NIC reconfiguration.
+	var devName string
+	var connected bool
+	for _, dev := range runConf.NetworkInterface {
+		switch dev.Key {
+		case "devName":
+			devName = dev.Value
+		case "connected":
+			connected = util.IsTrueOrEmpty(dev.Value)
+		}
+	}
+
+	if devName != "" {
+		err := d.setNICLink(devName, connected, false)
 		if err != nil {
 			return err
 		}
@@ -1947,8 +2004,9 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 			return "", nil, err
 		}
 
-		// Check if we need to change idmap.
-		if nextMap != nil && d.state.OS.IdmapSet != nil && !d.state.OS.IdmapSet.Includes(nextMap) {
+		// Allocate a map when missing (e.g. after a rebuild of a never-started
+		// instance) or when the current one is outside the host's allowed range.
+		if d.state.OS.IdmapSet != nil && (nextMap == nil || !d.state.OS.IdmapSet.Includes(nextMap)) {
 			// Update the idmap.
 			idmapSet, base, err := d.findIdmap()
 			if err != nil {
@@ -2220,7 +2278,7 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 		// Pass any cgroups rules into LXC.
 		if len(runConf.CGroups) > 0 {
 			for _, rule := range runConf.CGroups {
-				if strings.HasPrefix(rule.Key, "devices.") && (!d.isCurrentlyPrivileged() || d.state.OS.RunningInUserNS) {
+				if strings.HasPrefix(rule.Key, "devices.") && d.state.OS.RunningInUserNS {
 					continue
 				}
 
@@ -2282,6 +2340,15 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 			}
 
 			for _, nicItem := range runConf.NetworkInterface {
+				// The connected state is not a LXC configuration key; we defer its handling to a post hook.
+				if nicItem.Key == "connected" {
+					runConf.PostHooks = append(runConf.PostHooks, func() error {
+						return d.setNICLink(dev.Name(), util.IsTrueOrEmpty(nicItem.Value), true)
+					})
+
+					continue
+				}
+
 				err = lxcSetConfigItem(cc, fmt.Sprintf("%s.%d.%s", networkKeyPrefix, nicID, nicItem.Key), nicItem.Value)
 				if err != nil {
 					return "", nil, fmt.Errorf("Failed to setup device network interface %q: %w", dev.Name(), err)
@@ -2302,6 +2369,12 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 				}
 			}
 		}
+	}
+
+	// Initialize the credentials directory.
+	err = d.setupCredentials(false)
+	if err != nil {
+		return "", nil, err
 	}
 
 	// Override NVIDIA_VISIBLE_DEVICES if we have devices that need it.
@@ -2375,6 +2448,23 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 		}
 	}
 
+	// Setup BPF token delegation if enabled
+	bpfConfig := d.bpfTokenConfig()
+	if bpfConfig.enable {
+		err = lxcSetConfigItem(cc, "lxc.hook.start-host", shellquote.Join(
+			fmt.Sprintf("/proc/%d/exe", os.Getpid()),
+			"forkbpf",
+			bpfConfig.mountPath,
+			bpfConfig.cmdTypes,
+			bpfConfig.mapTypes,
+			bpfConfig.progTypes,
+			bpfConfig.attachTypes,
+		))
+		if err != nil {
+			return "", nil, err
+		}
+	}
+
 	// Load the LXC raw config.
 	err = d.loadRawLXCConfig(cc)
 	if err != nil {
@@ -2440,6 +2530,39 @@ func (d *lxc) startCommon() (string, []func() error, error) {
 	reverter.Success()
 
 	return configPath, postStartHooks, nil
+}
+
+type bpfTokenConfig struct {
+	enable      bool
+	mountPath   string
+	cmdTypes    string
+	mapTypes    string
+	progTypes   string
+	attachTypes string
+}
+
+func (d *lxc) bpfTokenConfig() bpfTokenConfig {
+	if util.IsTrue(d.expandedConfig["security.privileged"]) {
+		return bpfTokenConfig{}
+	}
+
+	cfg := bpfTokenConfig{
+		mountPath:   d.expandedConfig["security.bpffs.path"],
+		cmdTypes:    d.expandedConfig["security.bpffs.delegate_cmds"],
+		mapTypes:    d.expandedConfig["security.bpffs.delegate_maps"],
+		progTypes:   d.expandedConfig["security.bpffs.delegate_progs"],
+		attachTypes: d.expandedConfig["security.bpffs.delegate_attachs"],
+	}
+
+	if cfg.cmdTypes != "" || cfg.mapTypes != "" || cfg.progTypes != "" || cfg.attachTypes != "" {
+		cfg.enable = true
+	}
+
+	if cfg.mountPath == "" {
+		cfg.mountPath = "/sys/fs/bpf"
+	}
+
+	return cfg
 }
 
 // detachInterfaceRename enters the container's network namespace and moves the named interface
@@ -2579,27 +2702,16 @@ func (d *lxc) Start(stateful bool) error {
 
 	name := project.Instance(d.Project().Name, d.name)
 
-	// Setup minimal environment for forkstart.
+	// Setup minimal environment for forkstart; instance variables go through lxc.environment.
 	envDict := map[string]string{
 		"container": "lxc",
-	}
-
-	for k, v := range d.expandedConfig {
-		after, ok := strings.CutPrefix(k, "environment.")
-		if ok {
-			envDict[after] = v
-		}
+		"PATH":      os.Getenv("PATH"),
 	}
 
 	for _, keepEnv := range []string{"LD_LIBRARY_PATH", "INCUS_DIR", "INCUS_SOCKET"} {
 		if os.Getenv(keepEnv) != "" {
 			envDict[keepEnv] = os.Getenv(keepEnv)
 		}
-	}
-
-	_, ok := envDict["PATH"]
-	if !ok {
-		envDict["PATH"] = os.Getenv("PATH")
 	}
 
 	env := make([]string, 0, len(envDict))
@@ -2616,7 +2728,8 @@ func (d *lxc) Start(stateful bool) error {
 		"forkstart",
 		name,
 		d.state.OS.LxcPath,
-		configPath)
+		configPath,
+		d.LogPath())
 	if err != nil && !d.IsRunning() {
 		// Attempt to extract the LXC errors
 		lxcLog := ""
@@ -2661,6 +2774,16 @@ func (d *lxc) Start(stateful bool) error {
 		_ = d.Stop(false)
 
 		return err
+	}
+
+	// Apply OOM priority after container is started and hooks completed.
+	err = d.setOOMPriority(d.InitPID())
+	if err != nil {
+		d.logger.Warn("Failed to set OOM priority", logger.Ctx{
+			"err":      err,
+			"instance": d.Name(),
+			"project":  d.Project().Name,
+		})
 	}
 
 	if op.Action() == "start" {
@@ -3455,6 +3578,7 @@ func (d *lxc) Render() (any, any, error) {
 		// Prepare the response.
 		snapState := api.InstanceSnapshot{
 			CreatedAt:       d.creationDate,
+			Description:     d.description,
 			ExpandedConfig:  d.expandedConfig,
 			ExpandedDevices: d.expandedDevices.CloneNative(),
 			LastUsedAt:      d.lastUsedDate,
@@ -3487,7 +3611,7 @@ func (d *lxc) Render() (any, any, error) {
 
 	instState.Description = d.description
 	instState.Architecture = architectureName
-	instState.Config = d.localConfig
+	instState.Config = maps.Clone(d.localConfig)
 	instState.CreatedAt = d.creationDate
 	instState.Devices = d.localDevices.CloneNative()
 	instState.Ephemeral = d.ephemeral
@@ -3698,7 +3822,12 @@ func (d *lxc) Snapshot(name string, expiry time.Time, stateful bool) error {
 }
 
 // Restore restores a snapshot.
-func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool) error {
+func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool, diskOnly bool) error {
+	// Check that migration.stateful is set for stateful actions.
+	if stateful && !d.CanLiveMigrate() {
+		return errors.New("Stateful restore requires that the instance migration.stateful be set to true")
+	}
+
 	var ctxMap logger.Ctx
 
 	op, err := operationlock.Create(d.Project().Name, d.Name(), d.op, operationlock.ActionRestore, false, false)
@@ -3815,17 +3944,34 @@ func (d *lxc) Restore(sourceContainer instance.Instance, stateful bool) error {
 		return err
 	}
 
-	// Restore the configuration.
-	args := db.InstanceArgs{
-		Architecture: sourceContainer.Architecture(),
-		Config:       sourceContainer.LocalConfig(),
-		Description:  sourceContainer.Description(),
-		Devices:      sourceContainer.LocalDevices(),
-		Ephemeral:    sourceContainer.IsEphemeral(),
-		Profiles:     sourceContainer.Profiles(),
-		Project:      sourceContainer.Project().Name,
-		Type:         sourceContainer.Type(),
-		Snapshot:     sourceContainer.IsSnapshot(),
+	args := db.InstanceArgs{}
+	if !diskOnly {
+		// Restore the configuration.
+		args = db.InstanceArgs{
+			Architecture: sourceContainer.Architecture(),
+			Config:       sourceContainer.LocalConfig(),
+			Description:  sourceContainer.Description(),
+			Devices:      sourceContainer.LocalDevices(),
+			Ephemeral:    sourceContainer.IsEphemeral(),
+			Profiles:     sourceContainer.Profiles(),
+			Project:      sourceContainer.Project().Name,
+			Type:         sourceContainer.Type(),
+			Snapshot:     sourceContainer.IsSnapshot(),
+		}
+	} else {
+		args = db.InstanceArgs{
+			Architecture: d.Architecture(),
+			Config:       d.LocalConfig(),
+			Description:  d.Description(),
+			Devices:      d.LocalDevices(),
+			Ephemeral:    d.IsEphemeral(),
+			Profiles:     d.Profiles(),
+			Project:      d.Project().Name,
+			Type:         d.Type(),
+			Snapshot:     d.IsSnapshot(),
+		}
+
+		args.Config["volatile.uuid.generation"] = sourceContainer.LocalConfig()["volatile.uuid.generation"]
 	}
 
 	// Don't pass as user-requested as there's no way to fix a bad config.
@@ -4084,6 +4230,14 @@ func (d *lxc) Rename(newName string, applyTemplateTrigger bool) error {
 		return errors.New("Renaming of running instance not allowed")
 	}
 
+	// Setup a new operation so a rename can't race another operation on the instance.
+	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionRename, nil, false, false)
+	if err != nil {
+		return fmt.Errorf("Failed to create instance rename operation: %w", err)
+	}
+
+	defer op.Done(nil)
+
 	// Clean things up.
 	d.cleanup()
 
@@ -4279,7 +4433,7 @@ func (d *lxc) CGroupSet(key string, value string) error {
 // Update applies updated config.
 func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	// Setup a new operation
-	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionCreate, operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
+	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionUpdate, []operationlock.Action{operationlock.ActionRestart, operationlock.ActionRestore}, false, false)
 	if err != nil {
 		return fmt.Errorf("Failed to create instance update operation: %w", err)
 	}
@@ -4419,6 +4573,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			d.release()
 			d.cConfig = false
 			_, _ = d.initLXC(true)
+			_ = d.setupCredentials(true)
 			cgroup.TaskSchedulerTrigger("container", d.name, "changed")
 		}
 	}()
@@ -4470,6 +4625,12 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 		newDevType, err := device.LoadByType(d.state, d.Project().Name, newDevice)
 		if err != nil {
 			return []string{} // Couldn't create Device, so this cannot be an update.
+		}
+
+		// Detached devices need to be fully recreated on update so that the update logic doesn't
+		// try to access non-existing LXC devices.
+		if !util.IsTrueOrEmpty(oldDevice["attached"]) {
+			return []string{}
 		}
 
 		return newDevType.UpdatableFields(oldDevType)
@@ -4560,7 +4721,7 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 	// If raw.lxc changed, re-validate the config.
 	if slices.Contains(changedConfig, "raw.lxc") && d.expandedConfig["raw.lxc"] != "" {
 		// Get a new liblxc instance.
-		cc, err := liblxc.NewContainer(d.name, d.state.OS.LxcPath)
+		cc, err := instance.NewLXCContainer(d.name, d.state.OS.LxcPath)
 		if err != nil {
 			return err
 		}
@@ -4696,6 +4857,16 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 				err = cg.SetBlkioWeight(priority)
 				if err != nil {
 					return err
+				}
+			} else if key == "limits.memory.oom_priority" {
+				// Configure the OOM priority.
+				err = d.setOOMPriority(cc.InitPid())
+				if err != nil {
+					d.logger.Warn("Failed to set OOM priority", logger.Ctx{
+						"err":      err,
+						"instance": d.Name(),
+						"project":  d.Project().Name,
+					})
 				}
 			} else if key == "limits.memory" || strings.HasPrefix(key, "limits.memory.") {
 				// Skip if no memory CGroup
@@ -4928,6 +5099,12 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 				}
 			}
 		}
+
+		// Update the credentials directory.
+		err = d.setupCredentials(true)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Re-generate the instance-id if needed.
@@ -4980,7 +5157,13 @@ func (d *lxc) Update(args db.InstanceArgs, userRequested bool) error {
 			profileNames = append(profileNames, profile.Name)
 		}
 
-		return cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		err = cluster.UpdateInstanceProfiles(ctx, tx.Tx(), object.ID, object.Project, profileNames)
+		if err != nil {
+			return err
+		}
+
+		// Re-check the project limits with the new config recorded, concurrent updates each passed on the old one.
+		return project.CheckLimits(tx, d.project.Name)
 	})
 	if err != nil {
 		return fmt.Errorf("Failed to update database: %w", err)
@@ -5176,8 +5359,8 @@ func (d *lxc) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties ma
 	fnam := filepath.Join(cDir, "metadata.yaml")
 
 	if util.PathExists(fnam) {
-		// Parse the metadata.
-		content, err := os.ReadFile(fnam)
+		// Parse the metadata, confined to the instance directory so an imported snapshot's symlink isn't followed.
+		content, err := readRegularFileInRoot(cDir, "metadata.yaml")
 		if err != nil {
 			_ = metaTarWriter.Close()
 			if rootfsTarWriter != nil {
@@ -5279,13 +5462,13 @@ func (d *lxc) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties ma
 	// Include all the rootfs files.
 	fnam = d.RootfsPath()
 	if rootfsWriter == nil {
-		err = filepath.Walk(fnam, writeToMetaTar)
+		err = instancewriter.Walk(fnam, writeToMetaTar)
 		if err != nil {
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return nil, err
 		}
 	} else {
-		err = filepath.Walk(fnam, writeToRootfsTar)
+		err = instancewriter.Walk(fnam, writeToRootfsTar)
 		if err != nil {
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return nil, err
@@ -5295,7 +5478,7 @@ func (d *lxc) Export(metaWriter io.Writer, rootfsWriter io.Writer, properties ma
 	// Include all the templates.
 	fnam = d.TemplatesPath()
 	if util.PathExists(fnam) {
-		err = filepath.Walk(fnam, writeToMetaTar)
+		err = instancewriter.Walk(fnam, writeToMetaTar)
 		if err != nil {
 			d.logger.Error("Failed exporting instance", ctxMap)
 			return nil, err
@@ -5422,10 +5605,22 @@ func (d *lxc) MigrateSend(args instance.MigrateSendArgs) error {
 	d.logger.Debug("Migration send starting")
 	defer d.logger.Debug("Migration send stopped")
 
+	// Check for an existing operation.
+
 	// Setup a new operation.
+	op := operationlock.Get(d.Project().Name, d.Name())
+	if op != nil && op.ActionMatch(operationlock.ActionMigrate) {
+		return errors.New("The instance is already being migrated")
+	}
+
 	op, err := operationlock.CreateWaitGet(d.Project().Name, d.Name(), d.op, operationlock.ActionMigrate, nil, false, true)
 	if err != nil {
 		return err
+	}
+
+	// If not running, stop any forkfile instance.
+	if !d.IsRunning() {
+		d.stopForkfile(false)
 	}
 
 	// Wait for essential migration connections before negotiation.
@@ -5576,7 +5771,7 @@ func (d *lxc) MigrateSend(args instance.MigrateSendArgs) error {
 
 	// Only send the snapshots that the target requests when refreshing.
 	if respHeader.GetRefresh() {
-		volSourceArgs.Snapshots = respHeader.GetSnapshotNames()
+		volSourceArgs.Snapshots = localMigration.RequestedSnapshots(offerHeader.SnapshotNames, respHeader.GetSnapshotNames())
 		allSnapshots := volSourceArgs.Info.Config.VolumeSnapshots
 
 		// Ensure that only the requested snapshots are included in the migration index header.
@@ -6298,6 +6493,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 				CreatedAt:    d.CreationDate(),
 				LastUsedAt:   d.LastUsedDate(),
 				Config:       d.LocalConfig(),
+				Description:  d.Description(),
 				Devices:      d.LocalDevices().CloneNative(),
 				Ephemeral:    d.IsEphemeral(),
 				Stateful:     d.IsStateful(),
@@ -6354,6 +6550,14 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 		// A zero length Snapshots slice indicates volume only migration in
 		// VolumeTargetArgs. So if VolumeOnly was requested, do not populate them.
 		if args.Snapshots {
+			// Snapshots may not be allowed in the project.
+			if len(snapshots) > 0 && args.ClusterMoveSourceName != d.name {
+				err := project.AllowSnapshotCreation(&d.project)
+				if err != nil {
+					return err
+				}
+			}
+
 			volTargetArgs.Snapshots = make([]*migration.Snapshot, 0, len(snapshots))
 			for _, snap := range snapshots {
 				volTargetArgs.Snapshots = append(volTargetArgs.Snapshots, &migration.Snapshot{Name: snap.Name})
@@ -6375,6 +6579,14 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 						if snapLocalRootDiskDeviceKey != "" {
 							snapArgs.Devices[snapLocalRootDiskDeviceKey]["pool"] = parentStoragePool
 						}
+					}
+
+					// The snapshot config comes from the source, check it against the project.
+					err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+						return project.AllowSnapshotImport(tx, d.project.Name, *snapArgs)
+					})
+					if err != nil {
+						return err
 					}
 
 					// Create the snapshot instance.
@@ -6456,7 +6668,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 					d.logger.Debug("Waiting to receive pre-dump rsync")
 
 					// Transfer a CRIU pre-dump.
-					err = rsync.Recv(internalUtil.AddSlash(imagesDir), stateConn, nil, rsyncFeatures)
+					err = rsync.Recv(internalUtil.AddSlash(imagesDir), stateConn, nil, rsyncFeatures, true)
 					if err != nil {
 						return fmt.Errorf("Failed receiving pre-dump rsync: %w", err)
 					}
@@ -6486,7 +6698,7 @@ func (d *lxc) MigrateReceive(args instance.MigrateReceiveArgs) error {
 
 			// Final CRIU dump.
 			d.logger.Debug("About to receive final dump rsync")
-			err = rsync.Recv(internalUtil.AddSlash(imagesDir), stateConn, nil, rsyncFeatures)
+			err = rsync.Recv(internalUtil.AddSlash(imagesDir), stateConn, nil, rsyncFeatures, true)
 			if err != nil {
 				return fmt.Errorf("Failed receiving final dump rsync: %w", err)
 			}
@@ -6789,7 +7001,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 	}
 
 	// Parse the metadata
-	content, err := os.ReadFile(fname)
+	content, err := readRegularFileInRoot(d.Path(), "metadata.yaml")
 	if err != nil {
 		return fmt.Errorf("Failed to read metadata: %w", err)
 	}
@@ -6841,9 +7053,24 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 		containerMeta["privileged"] = "false"
 	}
 
-	// Go through the templates
+	// Open the container's rootfs as an os.Root. All template
+	// operations will then be relative to this root, avoiding issues with
+	// template files or paths within those templates attempting to access the
+	// fhost rootfs.
+	rootfs, err := os.OpenRoot(d.RootfsPath())
+	if err != nil {
+		return fmt.Errorf("Failed to open instance rootfs path: %w", err)
+	}
+
+	defer func() { _ = rootfs.Close() }()
+
+	// Go through the templates.
 	for tplPath, tpl := range metadata.Templates {
 		err = func(tplPath string, tpl *api.ImageMetadataTemplate) error {
+			if tpl == nil {
+				return fmt.Errorf("Template %q has no definition", tplPath)
+			}
+
 			var w *os.File
 
 			// Check if the template should be applied now
@@ -6853,15 +7080,72 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return nil
 			}
 
-			// Open the file to template, create if needed
-			fullpath := filepath.Join(d.RootfsPath(), strings.TrimLeft(tplPath, "/"))
-			if util.PathExists(fullpath) {
+			// Perform some early security checks on the template itself.
+			relPath := strings.TrimLeft(tplPath, "/")
+
+			if filepath.Base(tpl.Template) != tpl.Template {
+				return errors.New("Template path is attempting to read outside of template directory")
+			}
+
+			tplDirStat, err := os.Lstat(d.TemplatesPath())
+			if err != nil {
+				return fmt.Errorf("Couldn't access template directory: %w", err)
+			}
+
+			if !tplDirStat.IsDir() {
+				return errors.New("Template directory isn't a regular directory")
+			}
+
+			tplFileStat, err := os.Lstat(filepath.Join(d.TemplatesPath(), tpl.Template))
+			if err != nil {
+				return fmt.Errorf("Couldn't access template file: %w", err)
+			}
+
+			if !tplFileStat.Mode().IsRegular() {
+				return errors.New("Template file isn't a regular file")
+			}
+
+			// Create the directory hierarchy, this has to be done
+			// somewhat manually as we not only need to create anything that's missing
+			// but also set the correct uid/gid.
+			relDir := path.Dir(relPath)
+
+			parent := ""
+			for _, part := range strings.Split(relDir, "/") {
+				if part == "" || part == "." {
+					continue
+				}
+
+				cur := path.Join(parent, part)
+
+				err = rootfs.Mkdir(cur, 0o755)
+				if err == nil {
+					// Fix ownership of any directory we just created.
+					err = rootfs.Chown(cur, int(rootUID), int(rootGID))
+					if err != nil {
+						return fmt.Errorf("Failed to set ownership on template directory: %w", err)
+					}
+				} else if !errors.Is(err, fs.ErrExist) {
+					return fmt.Errorf("Failed to create template directory: %w", err)
+				}
+
+				parent = cur
+			}
+
+			// Check whether the target file already exists.
+			_, err = rootfs.Stat(relPath)
+			existing := err == nil
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("Failed to check template file: %w", err)
+			}
+
+			if existing {
 				if tpl.CreateOnly {
 					return nil
 				}
 
 				// Open the existing file
-				w, err = os.Create(fullpath)
+				w, err = rootfs.OpenFile(relPath, os.O_WRONLY|os.O_TRUNC, 0)
 				if err != nil {
 					return fmt.Errorf("Failed to create template file: %w", err)
 				}
@@ -6907,14 +7191,8 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 					fileMode = os.FileMode(mode) & os.ModePerm
 				}
 
-				// Create the directories leading to the file
-				err = internalUtil.MkdirAllOwner(path.Dir(fullpath), 0o755, int(rootUID), int(rootGID))
-				if err != nil {
-					return err
-				}
-
-				// Create the file itself
-				w, err = os.Create(fullpath)
+				// Create the file itself beneath the rootfs.
+				w, err = rootfs.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fileMode.Perm())
 				if err != nil {
 					return err
 				}
@@ -6938,14 +7216,6 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return fmt.Errorf("Failed to read template file: %w", err)
 			}
 
-			// Restrict filesystem access to within the container's rootfs
-			tplSet := pongo2.NewSet(fmt.Sprintf("%s-%s", d.name, tpl.Template), template.ChrootLoader{Path: d.RootfsPath()})
-
-			tplRender, err := tplSet.FromString("{% autoescape off %}" + string(tplString) + "{% endautoescape %}")
-			if err != nil {
-				return fmt.Errorf("Failed to render template: %w", err)
-			}
-
 			configGet := func(confKey, confDefault *pongo2.Value) *pongo2.Value {
 				val, ok := d.expandedConfig[confKey.String()]
 				if !ok {
@@ -6955,8 +7225,7 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				return pongo2.AsValue(strings.TrimRight(val, "\r\n"))
 			}
 
-			// Render the template
-			err = tplRender.ExecuteWriter(pongo2.Context{
+			err = internalUtil.RenderTemplateFile(w, string(tplString), pongo2.Context{
 				"trigger":    trigger,
 				"path":       tplPath,
 				"container":  containerMeta,
@@ -6965,9 +7234,9 @@ func (d *lxc) templateApplyNow(trigger instance.TemplateTrigger) error {
 				"devices":    d.expandedDevices,
 				"properties": tpl.Properties,
 				"config_get": configGet,
-			}, w)
+			})
 			if err != nil {
-				return err
+				return fmt.Errorf("Failed to render template: %w", err)
 			}
 
 			return w.Close()
@@ -7169,6 +7438,8 @@ func (d *lxc) FileSFTPConn() (net.Conn, error) {
 		pidFile := filepath.Join(d.RunPath(), "forkfile.pid")
 		err = os.WriteFile(pidFile, fmt.Appendf(nil, "%d\n", forkfile.Process.Pid), 0o600)
 		if err != nil {
+			_ = forkfile.Process.Kill()
+			_ = forkfile.Wait()
 			chReady <- fmt.Errorf("Failed to write forkfile PID: %w", err)
 			return
 		}
@@ -7236,10 +7507,30 @@ func (d *lxc) FileSFTP() (*sftp.Client, error) {
 
 // stopForkFile attempts to send SIGTERM (if force is true) or SIGINT to forkfile then waits for it to exit.
 func (d *lxc) stopForkfile(force bool) {
+	var pid int64
+
 	// Make sure that when the function exits, no forkfile is running by acquiring the lock (which indicates
 	// that forkfile isn't running and holding the lock) and then releasing it.
 	defer func() {
-		unlock, err := locking.Lock(context.TODO(), d.forkfileRunningLockName())
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		unlock, err := locking.Lock(ctx, d.forkfileRunningLockName())
+		if err == nil {
+			unlock()
+			return
+		}
+
+		// Its clients decide how long a graceful stop takes, don't let them hold things up forever.
+		if pid > 0 {
+			d.logger.Warn("Killing forkfile that didn't stop in time", logger.Ctx{"pid": pid})
+			_ = unix.Kill(int(pid), unix.SIGKILL)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		unlock, err = locking.Lock(ctx, d.forkfileRunningLockName())
 		if err != nil {
 			return
 		}
@@ -7252,7 +7543,7 @@ func (d *lxc) stopForkfile(force bool) {
 		return
 	}
 
-	pid, err := strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64)
+	pid, err = strconv.ParseInt(strings.TrimSpace(string(content)), 10, 64)
 	if err != nil {
 		return
 	}
@@ -7374,11 +7665,16 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		}
 	}
 
-	// Prepare the environment
-	envSlice := []string{}
-
+	// Prepare the environment, passed NUL separated over a pipe to keep it off the command line.
+	envBuf := []byte{}
 	for k, v := range req.Environment {
-		envSlice = append(envSlice, fmt.Sprintf("%s=%s", k, v))
+		entry := fmt.Sprintf("%s=%s", k, v)
+		if strings.ContainsRune(entry, 0) {
+			return nil, fmt.Errorf("Invalid environment variable %q", k)
+		}
+
+		envBuf = append(envBuf, entry...)
+		envBuf = append(envBuf, 0)
 	}
 
 	// Setup logfile
@@ -7410,10 +7706,6 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 	}
 
 	args = append(args, "--")
-	args = append(args, "env")
-	args = append(args, envSlice...)
-
-	args = append(args, "--")
 	args = append(args, "cmd")
 	args = append(args, req.Command...)
 
@@ -7442,6 +7734,28 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		cmd.Env = append(os.Environ(), "LXC_MEMFD_REXEC=1")
 	}
 
+	// Every stream needs an open file, forkexec attaches them by descriptor number.
+	if stdin == nil || stdout == nil || stderr == nil {
+		devNull, err := os.OpenFile("/dev/null", os.O_RDWR, 0)
+		if err != nil {
+			return nil, err
+		}
+
+		defer logger.WarnOnError(devNull.Close, "Failed to close /dev/null")
+
+		if stdin == nil {
+			stdin = devNull
+		}
+
+		if stdout == nil {
+			stdout = devNull
+		}
+
+		if stderr == nil {
+			stderr = devNull
+		}
+	}
+
 	// Setup communication PIPE
 	rStatus, wStatus, err := os.Pipe()
 	defer func() { _ = rStatus.Close() }()
@@ -7449,11 +7763,27 @@ func (d *lxc) Exec(req api.InstanceExecPost, stdin *os.File, stdout *os.File, st
 		return nil, err
 	}
 
-	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus}
-	err = cmd.Start()
-	_ = wStatus.Close()
+	// Setup the environment PIPE
+	rEnv, wEnv, err := os.Pipe()
 	if err != nil {
 		return nil, err
+	}
+
+	cmd.ExtraFiles = []*os.File{stdin, stdout, stderr, wStatus, rEnv}
+	err = cmd.Start()
+	_ = wStatus.Close()
+	_ = rEnv.Close()
+	if err != nil {
+		_ = wEnv.Close()
+		return nil, err
+	}
+
+	_, err = wEnv.Write(envBuf)
+	_ = wEnv.Close()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("Failed to pass the environment to forkexec: %w", err)
 	}
 
 	attachedPid := linux.ReadPid(rStatus)
@@ -8178,7 +8508,7 @@ func (d *lxc) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 
 		// Attempt to include all existing interfaces
 		cname := project.Instance(d.Project().Name, d.Name())
-		cc, err := liblxc.NewContainer(cname, d.state.OS.LxcPath)
+		cc, err := instance.NewLXCContainer(cname, d.state.OS.LxcPath)
 		if err == nil {
 			defer func() { _ = cc.Release() }()
 
@@ -8217,13 +8547,15 @@ func (d *lxc) FillNetworkDevice(name string, m deviceConfig.Device) (deviceConfi
 		return nil, err
 	}
 
+	isPhysicalWithBridge := device.IsPhysicalNICWithBridge(d.state, d.Project().Name, m)
+
 	// Fill in the MAC address.
-	if !slices.Contains([]string{"physical", "ipvlan"}, nicType) && m["hwaddr"] == "" {
+	if (!slices.Contains([]string{"physical", "ipvlan"}, nicType) || isPhysicalWithBridge) && m["hwaddr"] == "" {
 		configKey := fmt.Sprintf("volatile.%s.hwaddr", name)
 		volatileHwaddr := d.localConfig[configKey]
 		if volatileHwaddr == "" {
 			// Generate a new MAC address.
-			volatileHwaddr, err = instance.DeviceNextInterfaceHWAddr()
+			volatileHwaddr, err = instance.DeviceNextInterfaceHWAddr(d.MACPattern())
 			if err != nil || volatileHwaddr == "" {
 				return nil, fmt.Errorf("Failed generating %q: %w", configKey, err)
 			}
@@ -8319,19 +8651,6 @@ func (d *lxc) IsFrozen() bool {
 // IsNesting returns if instance is nested.
 func (d *lxc) IsNesting() bool {
 	return util.IsTrue(d.expandedConfig["security.nesting"])
-}
-
-func (d *lxc) isCurrentlyPrivileged() bool {
-	if !d.IsRunning() {
-		return d.IsPrivileged()
-	}
-
-	idmap, err := d.CurrentIdmap()
-	if err != nil {
-		return d.IsPrivileged()
-	}
-
-	return idmap == nil
 }
 
 // IsPrivileged returns if instance is privileged.
@@ -8732,6 +9051,16 @@ func (d *lxc) Metrics(hostInterfaces []net.Interface) (*metrics.MetricSet, error
 		out.AddSamples(metrics.ProcsTotal, metrics.Sample{Value: float64(pids)})
 	}
 
+	// Set the timestamps
+	startedAt, err := d.processStartedAt(d.InitPID())
+	if err != nil {
+		d.logger.Warn("Failed to get instance startup time", logger.Ctx{"err": err})
+	} else {
+		out.AddSamples(metrics.BootTimeSeconds, metrics.Sample{Value: float64(startedAt.Unix())})
+	}
+
+	out.AddSamples(metrics.TimeSeconds, metrics.Sample{Value: float64(time.Now().Unix())})
+
 	return out, nil
 }
 
@@ -8819,6 +9148,11 @@ func (d *lxc) getFSStats() (*metrics.MetricSet, error) {
 				realDev = dev["source"]
 			}
 		} else {
+			// Skip special disks.
+			if device.IsSpecialDisk(dev["source"]) {
+				continue
+			}
+
 			source := dev["source"]
 
 			statfs, err = linux.StatVFS(source)
@@ -8937,4 +9271,140 @@ func (d *lxc) ReloadDevice(devName string) error {
 // CanLiveMigrate returns whether the container is live-migratable.
 func (d *lxc) CanLiveMigrate() bool {
 	return util.IsTrue(d.expandedConfig["migration.stateful"])
+}
+
+// setupCredentials sets up the systemd credentials directory.
+func (d *lxc) setupCredentials(update bool) error {
+	// Skip updating if the container isn't running.
+	if update && !d.IsRunning() {
+		return nil
+	}
+
+	credentialsDir := filepath.Join(d.Path(), "credentials")
+	credentials := map[string][]byte{}
+	oldCredentials := map[string]bool{}
+
+	var rootUID, rootGID int64
+	idmapset, err := d.NextIdmap()
+	if err != nil {
+		return err
+	}
+
+	if idmapset != nil {
+		rootUID, rootGID = idmapset.ShiftIntoNS(0, 0)
+	}
+
+	for k, v := range d.expandedConfig {
+		after, ok := strings.CutPrefix(k, "systemd.credential.")
+		if ok {
+			credentials[after] = []byte(v)
+			continue
+		}
+
+		after, ok = strings.CutPrefix(k, "systemd.credential-binary.")
+		if ok {
+			data, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(v, "="))
+			if err != nil {
+				return fmt.Errorf("Invalid base64 value for %q: %q", k, v)
+			}
+
+			credentials[after] = data
+		}
+	}
+
+	// Cleanup the credentials directory.
+	if update && util.PathExists(credentialsDir) {
+		credEntries, err := os.ReadDir(credentialsDir)
+		if err != nil {
+			return fmt.Errorf("Failed to list credentials directory: %w", err)
+		}
+
+		for _, entry := range credEntries {
+			oldCredentials[entry.Name()] = true
+		}
+	} else {
+		_ = os.RemoveAll(credentialsDir)
+
+		err = internalUtil.MkdirAllOwner(credentialsDir, 0o100, int(rootUID), int(rootGID))
+		if err != nil {
+			return fmt.Errorf("Failed to create credentials directory: %w", err)
+		}
+	}
+
+	credsRoot, err := os.OpenRoot(credentialsDir)
+	if err != nil {
+		return fmt.Errorf("Failed to open the credentials directory: %w", err)
+	}
+
+	defer func() { _ = credsRoot.Close() }()
+
+	for k, v := range credentials {
+		err := credsRoot.WriteFile(k, v, 0o400)
+		if err != nil {
+			return fmt.Errorf("Failed to write credential %q: %w", k, err)
+		}
+
+		err = credsRoot.Chown(k, int(rootUID), int(rootGID))
+		if err != nil {
+			return fmt.Errorf("Failed setting permissions for file %q: %w", k, err)
+		}
+
+		delete(oldCredentials, k)
+	}
+
+	for oldCredential := range oldCredentials {
+		err = os.Remove(filepath.Join(credentialsDir, oldCredential))
+		if err != nil {
+			return fmt.Errorf("Failed to remove credential %q: %w", oldCredential, err)
+		}
+	}
+
+	return nil
+}
+
+// GuestOS returns the guest OS. For containers, we can safely assume Linux.
+func (d *lxc) GuestOS() string {
+	return "linux"
+}
+
+// CreateQcow2Snapshot creates a qcow2 snapshot for a running instance. Not supported by containers.
+func (d *lxc) CreateQcow2Snapshot(devPath string, devName string, snapName string, backingFilename string) error {
+	return nil
+}
+
+// DeleteQcow2Snapshot deletes a qcow2 snapshot for a running instance. Not supported by containers.
+func (d *lxc) DeleteQcow2Snapshot(devName string, snapshotIndex int, backingFilename string) error {
+	return nil
+}
+
+// ExportQcow2Block exports a qcow2 block device. Not supported by containers.
+func (d *lxc) ExportQcow2Block(diskIndex int) (func(), string, error) {
+	return nil, "", nil
+}
+
+// setNICLink sets the link status of the given device.
+func (d *lxc) setNICLink(devName string, connected bool, assumeUp bool) error {
+	// This check is added so that devices that cannot handle link states do not fail to initialize.
+	if connected && assumeUp {
+		return nil
+	}
+
+	link, err := ip.LinkByName(d.localConfig["volatile."+devName+".host_name"])
+	if err != nil {
+		return fmt.Errorf("Failed to find interface %s: %w", devName, err)
+	}
+
+	if connected {
+		err = link.SetUp()
+		if err != nil {
+			return fmt.Errorf("Failed to bring %s up: %w", devName, err)
+		}
+	} else {
+		err = link.SetDown()
+		if err != nil {
+			return fmt.Errorf("Failed to bring %s down: %w", devName, err)
+		}
+	}
+
+	return nil
 }

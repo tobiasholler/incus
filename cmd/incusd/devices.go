@@ -231,6 +231,11 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					continue
 				}
 
+				var pci string
+				if strings.HasPrefix(props["DEVPATH"], "/devices/pci") {
+					pci = filepath.Base(strings.Split(props["DEVPATH"], "/usb")[0])
+				}
+
 				vendor := ""
 				product := ""
 				if action == "add" {
@@ -261,6 +266,7 @@ func deviceNetlinkListener() (chan []string, chan device.USBEvent, chan device.U
 					 */
 					vendor,
 					product,
+					pci,
 					major,
 					minor,
 					subsystem,
@@ -520,7 +526,8 @@ func deviceTaskBalance(s *state.State) {
 			// Pinned
 			containerCpus, err := resources.ParseCpuset(cpulimit)
 			if err != nil {
-				return
+				logger.Warn("Skipping instance with an invalid CPU set", logger.Ctx{"instance": c.Name(), "project": c.Project().Name, "cpuset": cpulimit, "err": err})
+				continue
 			}
 
 			if conf["limits.cpu"] != "" && len(numaCpus) > 0 {

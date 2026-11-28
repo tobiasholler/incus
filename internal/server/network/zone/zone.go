@@ -149,8 +149,50 @@ func (d *zone) Etag() []any {
 	return []any{d.info.Name, d.info.Description, d.info.Config}
 }
 
+// validateContact checks a contact, which may be written as an e-mail address.
+func validateContact(contact string) error {
+	return validateDomainName(strings.Replace(contact, "@", ".", 1))
+}
+
+// validateDomainName checks that every label of a name fits on a zone file line.
+func validateDomainName(name string) error {
+	for label := range strings.SplitSeq(strings.TrimSuffix(name, "."), ".") {
+		if label == "*" {
+			continue
+		}
+
+		if len(label) == 0 || len(label) > 63 {
+			return fmt.Errorf("Invalid DNS name %q", name)
+		}
+
+		for _, r := range label {
+			if r != '-' && r != '_' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
+				return fmt.Errorf("Invalid DNS name %q", name)
+			}
+		}
+	}
+
+	return nil
+}
+
 // validateName checks name is valid.
 func (d *zone) validateName(name string) error {
+	// Allow root records.
+	if name == "@" {
+		return nil
+	}
+
+	err := validateDomainName(name)
+	if err != nil {
+		return err
+	}
+
+	// Allow wildcards.
+	name = strings.TrimPrefix(name, "*.")
+
+	// Allow underscore prefix (SRV, TXT and other service records).
+	name = strings.TrimPrefix(name, "_")
+
 	return validate.IsAPIName(name, false)
 }
 
@@ -166,7 +208,15 @@ func (d *zone) validateConfig(info *api.NetworkZonePut) error {
 	//  type: string set
 	//  required: no
 	//  shortdesc: Comma-separated list of DNS server FQDNs (for NS records)
-	rules["dns.nameservers"] = validate.IsListOf(validate.IsAny)
+	rules["dns.nameservers"] = validate.Optional(validate.IsListOf(validateDomainName))
+
+	// gendoc:generate(entity=network_zone, group=common, key=dns.contact)
+	//
+	// ---
+	//  type: string
+	//  required: no
+	//  shortdesc: Admin contact email for DNS server
+	rules["dns.contact"] = validate.Optional(validateContact)
 
 	// gendoc:generate(entity=network_zone, group=common, key=network.nat)
 	//
@@ -390,12 +440,34 @@ func (d *zone) Content() (*strings.Builder, error) {
 	// Get all managed networks across all projects.
 	var projectNetworks map[string]map[int64]api.Network
 	var zoneProjects map[string]string
+	instProjects := []string{d.projectName}
+
 	err = d.state.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
 		projectNetworks, err = tx.GetCreatedNetworks(ctx)
 		if err != nil {
 			return fmt.Errorf("Failed to load all networks: %w", err)
 		}
 
+		if d.projectName == api.ProjectDefaultName {
+			// Get all projects that don't have the network zone feature enabled.
+			projects, err := dbCluster.GetProjects(ctx, tx.Tx())
+			if err != nil {
+				return fmt.Errorf("Failed to load all projects: %w", err)
+			}
+
+			for _, dbProject := range projects {
+				apiProject, err := dbProject.ToAPI(ctx, tx.Tx())
+				if err != nil {
+					return fmt.Errorf("Failed to load project %q: %w", dbProject.Name, err)
+				}
+
+				if !util.IsTrue(apiProject.Config["features.networks.zones"]) {
+					instProjects = append(instProjects, apiProject.Name)
+				}
+			}
+		}
+
+		// Get a map of zone names to project.
 		zones, err := dbCluster.GetNetworkZones(ctx, tx.Tx())
 		if err != nil {
 			return fmt.Errorf("Failed to load all network zones: %w", err)
@@ -430,11 +502,17 @@ func (d *zone) Content() (*strings.Builder, error) {
 			includeV6 := includeNAT || util.IsFalseOrEmpty(netConfig["ipv6.nat"])
 
 			// Check if dealing with a reverse zone.
-			isReverse4 := strings.HasSuffix(d.info.Name, ip4Arpa)
-			isReverse6 := strings.HasSuffix(d.info.Name, ip6Arpa)
+			isReverse4 := strings.HasSuffix(d.info.Name, localUtil.IPv4Arpa)
+			isReverse6 := strings.HasSuffix(d.info.Name, localUtil.IPv6Arpa)
 			isReverse := isReverse4 || isReverse6
 
 			genRecord := func(name string, ip net.IP) map[string]string {
+				// Skip names that can't be written to the zone file as they are.
+				err := validateDomainName(name)
+				if err != nil {
+					return nil
+				}
+
 				isV4 := ip.To4() != nil
 
 				// Skip disabled families.
@@ -468,7 +546,7 @@ func (d *zone) Content() (*strings.Builder, error) {
 					}
 
 					// Get the ARPA record.
-					reverseAddr := reverse(ip)
+					reverseAddr := localUtil.ReverseDNS(ip)
 					if reverseAddr == "" {
 						return nil
 					}
@@ -481,52 +559,52 @@ func (d *zone) Content() (*strings.Builder, error) {
 				return record
 			}
 
-			if isReverse {
-				// Load network leases in correct project context for each forward zone referenced.
-				for _, forwardZoneName := range util.SplitNTrimSpace(n.Config()["dns.zone.forward"], ",", -1, true) {
-					// Get forward zone's project.
-					forwardZoneProjectName := zoneProjects[forwardZoneName]
-					if forwardZoneProjectName == "" {
-						return nil, fmt.Errorf("Associated project not found for zone %q", forwardZoneName)
-					}
+			for _, instProjectName := range instProjects {
+				if isReverse {
+					// Load network leases in correct project context for each forward zone referenced.
+					for _, forwardZoneName := range util.SplitNTrimSpace(n.Config()["dns.zone.forward"], ",", -1, true) {
+						if !slices.Contains(instProjects, zoneProjects[forwardZoneName]) {
+							continue
+						}
 
-					// Load the leases for the forward zone project.
-					leases, err := n.Leases(forwardZoneProjectName, request.ClientTypeNormal)
+						// Load the leases for the forward zone project.
+						leases, err := n.Leases(instProjectName, request.ClientTypeNormal)
+						if err != nil {
+							return nil, err
+						}
+
+						// Convert leases to usable PTR records.
+						for _, lease := range leases {
+							ip := net.ParseIP(lease.Address)
+
+							// Get the record.
+							record := genRecord(fmt.Sprintf("%s.%s", lease.Hostname, forwardZoneName), ip)
+							if record == nil {
+								continue
+							}
+
+							records = append(records, record)
+						}
+					}
+				} else {
+					// Load the leases in the forward zone's project.
+					leases, err := n.Leases(instProjectName, request.ClientTypeNormal)
 					if err != nil {
 						return nil, err
 					}
 
-					// Convert leases to usable PTR records.
+					// Convert leases to usable records.
 					for _, lease := range leases {
 						ip := net.ParseIP(lease.Address)
 
 						// Get the record.
-						record := genRecord(fmt.Sprintf("%s.%s", lease.Hostname, forwardZoneName), ip)
+						record := genRecord(lease.Hostname, ip)
 						if record == nil {
 							continue
 						}
 
 						records = append(records, record)
 					}
-				}
-			} else {
-				// Load the leases in the forward zone's project.
-				leases, err := n.Leases(d.projectName, request.ClientTypeNormal)
-				if err != nil {
-					return nil, err
-				}
-
-				// Convert leases to usable records.
-				for _, lease := range leases {
-					ip := net.ParseIP(lease.Address)
-
-					// Get the record.
-					record := genRecord(lease.Hostname, ip)
-					if record == nil {
-						continue
-					}
-
-					records = append(records, record)
 				}
 			}
 		}
@@ -558,7 +636,7 @@ func (d *zone) Content() (*strings.Builder, error) {
 	// Get the nameservers.
 	nameservers := []string{}
 	for _, entry := range strings.Split(d.info.Config["dns.nameservers"], ",") {
-		entry = strings.TrimSpace(entry)
+		entry = strings.TrimSuffix(strings.TrimSpace(entry), ".")
 		if entry == "" {
 			continue
 		}
@@ -566,15 +644,22 @@ func (d *zone) Content() (*strings.Builder, error) {
 		nameservers = append(nameservers, entry)
 	}
 
-	primary := "hostmaster." + d.info.Name
+	primary := d.info.Name
 	if len(nameservers) > 0 {
 		primary = nameservers[0]
+	}
+
+	contact := "hostmaster." + primary
+	if len(d.info.Config["dns.contact"]) > 0 {
+		contact = d.info.Config["dns.contact"]
+		contact = strings.TrimSuffix(strings.TrimSpace(contact), ".")
 	}
 
 	// Template the zone file.
 	sb := &strings.Builder{}
 	err = zoneTemplate.Execute(sb, map[string]any{
 		"primary":     primary,
+		"contact":     contact,
 		"nameservers": nameservers,
 		"zone":        d.info.Name,
 		"serial":      time.Now().Unix(),
@@ -600,15 +685,22 @@ func (d *zone) SOA() (*strings.Builder, error) {
 		nameservers = append(nameservers, entry)
 	}
 
-	primary := "hostmaster." + d.info.Name
+	primary := d.info.Name
 	if len(nameservers) > 0 {
 		primary = nameservers[0]
+	}
+
+	contact := "hostmaster." + primary
+	if len(d.info.Config["dns.contact"]) > 0 {
+		contact = d.info.Config["dns.contact"]
+		contact = strings.TrimSuffix(strings.TrimSpace(contact), ".")
 	}
 
 	// Template the zone file.
 	sb := &strings.Builder{}
 	err := zoneTemplate.Execute(sb, map[string]any{
 		"primary":     primary,
+		"contact":     contact,
 		"nameservers": nameservers,
 		"zone":        d.info.Name,
 		"serial":      time.Now().Unix(),

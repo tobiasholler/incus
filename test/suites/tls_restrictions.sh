@@ -15,7 +15,7 @@ test_tls_restrictions() {
     METRICS_FINGERPRINT="$(incus config trust list --format csv --columns cf | grep -F metrics.local | cut -d, -f2)"
     incus config trust remove "${METRICS_FINGERPRINT}"
 
-    FINGERPRINT="$(incus config trust list --format csv --columns f)"
+    FINGERPRINT="$(incus config trust list --format csv --columns nf | grep -F foo | cut -d, -f2)"
 
     # Validate admin rights with no restrictions
     incus_remote project create localhost:blah
@@ -38,6 +38,9 @@ test_tls_restrictions() {
     incus_remote project list localhost: | grep -q blah
 
     ! incus_remote project create localhost:blah1 || false
+
+    # Confirm inability to change certificate type
+    ! incus query "/1.0/certificates/${FINGERPRINT}" -X PATCH -d '{"type": "server"}' || false
 
     # Cleanup
     incus config trust show "${FINGERPRINT}" | sed -e "s/restricted: true/restricted: false/" | incus config trust edit "${FINGERPRINT}"

@@ -12,6 +12,7 @@ import (
 	"gopkg.in/yaml.v2"
 
 	"github.com/lxc/incus/v6/internal/instancewriter"
+	internalIO "github.com/lxc/incus/v6/internal/io"
 	"github.com/lxc/incus/v6/internal/server/backup"
 	"github.com/lxc/incus/v6/internal/server/db"
 	dbCluster "github.com/lxc/incus/v6/internal/server/db/cluster"
@@ -23,9 +24,11 @@ import (
 	"github.com/lxc/incus/v6/internal/server/project"
 	"github.com/lxc/incus/v6/internal/server/state"
 	storagePools "github.com/lxc/incus/v6/internal/server/storage"
+	"github.com/lxc/incus/v6/internal/server/storage/drivers"
 	"github.com/lxc/incus/v6/internal/server/task"
 	internalUtil "github.com/lxc/incus/v6/internal/util"
 	"github.com/lxc/incus/v6/shared/api"
+	"github.com/lxc/incus/v6/shared/archive"
 	"github.com/lxc/incus/v6/shared/idmap"
 	"github.com/lxc/incus/v6/shared/ioprogress"
 	"github.com/lxc/incus/v6/shared/logger"
@@ -34,8 +37,58 @@ import (
 	"github.com/lxc/incus/v6/shared/util"
 )
 
+// quotaWriteCloser bounds a stored backup by the project's disk budget.
+type quotaWriteCloser struct {
+	io.Writer
+	io.Closer
+}
+
+// backupQuotaWriter wraps a stored backup's file in the project's remaining disk budget.
+func backupQuotaWriter(s *state.State, projectName string, f io.WriteCloser) (io.WriteCloser, error) {
+	var budget int64
+
+	err := s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		var err error
+
+		budget, err = project.GetSpaceBudget(tx, projectName)
+
+		return err
+	})
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+
+	return &quotaWriteCloser{Writer: internalIO.NewQuotaWriter(f, budget), Closer: f}, nil
+}
+
+// backupDecompress runs a decompressor into the file, bounded by the project's disk budget.
+func backupDecompress(decomArgs []string, tarFile *os.File, budget int64) error {
+	pipeReader, pipeWriter, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+
+	chCopy := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(internalIO.NewQuotaWriter(tarFile, budget), pipeReader)
+		_ = pipeReader.Close()
+		chCopy <- err
+	}()
+
+	err = archive.ExtractWithFds(decomArgs[0], decomArgs[1:], nil, nil, pipeWriter)
+	_ = pipeWriter.Close()
+
+	copyErr := <-chCopy
+	if copyErr != nil {
+		return copyErr
+	}
+
+	return err
+}
+
 // Create a new backup.
-func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.Instance, op *operations.Operation) error {
+func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.Instance, op *operations.Operation, writer *io.PipeWriter) error {
 	l := logger.AddContext(logger.Ctx{"project": sourceInst.Project().Name, "instance": sourceInst.Name(), "name": args.Name})
 	l.Debug("Instance backup started")
 	defer l.Debug("Instance backup finished")
@@ -54,28 +107,37 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 		args.OptimizedStorage = false
 	}
 
-	// Create the database entry.
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.CreateInstanceBackup(ctx, args)
-	})
-	if err != nil {
-		if errors.Is(err, db.ErrAlreadyDefined) {
-			return fmt.Errorf("Backup %q already exists", args.Name)
+	var b *backup.InstanceBackup
+
+	if args.Name == "" {
+		b = backup.NewInstanceBackup(s, sourceInst, 0, "", args.CreationDate, args.ExpiryDate, args.InstanceOnly, args.OptimizedStorage)
+	} else {
+		// Create the database entry.
+		var backupID int
+
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupID, err = tx.CreateInstanceBackup(ctx, args)
+			return err
+		})
+		if err != nil {
+			if errors.Is(err, db.ErrAlreadyDefined) {
+				return fmt.Errorf("Backup %q already exists", args.Name)
+			}
+
+			return fmt.Errorf("Insert backup info into database: %w", err)
 		}
 
-		return fmt.Errorf("Insert backup info into database: %w", err)
-	}
-
-	reverter.Add(func() {
-		_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.DeleteInstanceBackup(ctx, args.Name)
+		reverter.Add(func() {
+			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.DeleteInstanceBackup(ctx, backupID)
+			})
 		})
-	})
 
-	// Get the backup struct.
-	b, err := instance.BackupLoadByName(s, sourceInst.Project().Name, args.Name)
-	if err != nil {
-		return fmt.Errorf("Load backup object: %w", err)
+		// Get the backup struct.
+		b, err = instance.BackupLoadByName(s, sourceInst.Project().Name, args.Name)
+		if err != nil {
+			return fmt.Errorf("Load backup object: %w", err)
+		}
 	}
 
 	// Detect compression method.
@@ -106,28 +168,41 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 		}
 	}
 
-	// Create the target path if needed.
-	backupsPath := internalUtil.VarPath("backups", "instances", project.Instance(sourceInst.Project().Name, sourceInst.Name()))
-	if !util.PathExists(backupsPath) {
-		err := os.MkdirAll(backupsPath, 0o700)
+	// Setup the tarball writer.
+	var tarFileWriter io.WriteCloser
+
+	if writer == nil {
+		// Create the target path if needed.
+		backupsPath := internalUtil.VarPath("backups", "instances", project.Instance(sourceInst.Project().Name, sourceInst.Name()))
+		if !util.PathExists(backupsPath) {
+			err := os.MkdirAll(backupsPath, 0o700)
+			if err != nil {
+				return err
+			}
+
+			reverter.Add(func() { _ = os.Remove(backupsPath) })
+		}
+
+		target := internalUtil.VarPath("backups", "instances", project.Instance(sourceInst.Project().Name, b.Name()))
+
+		l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
+		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
+		}
+
+		// Hold the stored backup to the project's disk budget.
+		tarFileWriter, err = backupQuotaWriter(s, sourceInst.Project().Name, tarFileWriter)
 		if err != nil {
 			return err
 		}
 
-		reverter.Add(func() { _ = os.Remove(backupsPath) })
-	}
-
-	target := internalUtil.VarPath("backups", "instances", project.Instance(sourceInst.Project().Name, b.Name()))
-
-	// Setup the tarball writer.
-	l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
-	tarFileWriter, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
+		reverter.Add(func() { _ = os.Remove(target) })
+	} else {
+		tarFileWriter = writer
 	}
 
 	defer func() { _ = tarFileWriter.Close() }()
-	reverter.Add(func() { _ = os.Remove(target) })
 
 	// Get IDMap to unshift container as the tarball is created.
 	var idmapSet *idmap.Set
@@ -145,20 +220,13 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 	tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, idmapSet)
 
 	// Setup tar writer go routine, with optional compression.
-	tarWriterRes := make(chan error)
-	var compressErr error
+	tarWriterRes := make(chan error, 1)
 
 	backupProgressWriter := &ioprogress.ProgressWriter{
+		WriteCloser: tarFileWriter,
 		Tracker: &ioprogress.ProgressTracker{
 			Handler: func(value, speed int64) {
-				meta := op.Metadata()
-				if meta == nil {
-					meta = make(map[string]any)
-				}
-
-				progressText := fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(value, 2), units.GetByteSizeString(speed, 2))
-				meta["create_backup_progress"] = progressText
-				_ = op.UpdateMetadata(meta)
+				_ = op.ExtendMetadata(map[string]any{"create_backup_progress": fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(value, 2), units.GetByteSizeString(speed, 2))})
 			},
 		},
 	}
@@ -166,17 +234,17 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 	go func(resCh chan<- error) {
 		l.Debug("Started backup tarball writer")
 		defer l.Debug("Finished backup tarball writer")
-		if compress != "none" {
-			backupProgressWriter.WriteCloser = tarFileWriter
-			compressErr = compressFile(compress, tarPipeReader, backupProgressWriter)
 
-			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if compressErr != nil {
-				_ = tarPipeWriter.Close()
-			}
+		var err error
+		if compress != "none" {
+			err = compressFile(compress, tarPipeReader, backupProgressWriter)
 		} else {
-			backupProgressWriter.WriteCloser = tarFileWriter
 			_, err = io.Copy(backupProgressWriter, tarPipeReader)
+		}
+
+		// On failure, fail any further tarball writes to end the export.
+		if err != nil {
+			_ = tarPipeReader.CloseWithError(err)
 		}
 
 		resCh <- err
@@ -185,13 +253,6 @@ func backupCreate(s *state.State, args db.InstanceBackup, sourceInst instance.In
 	// Write index file.
 	l.Debug("Adding backup index file")
 	err = backupWriteIndex(sourceInst, pool, b.OptimizedStorage(), !b.InstanceOnly(), tarWriter)
-
-	// Check compression errors.
-	if compressErr != nil {
-		return compressErr
-	}
-
-	// Check backupWriteIndex for errors.
 	if err != nil {
 		return fmt.Errorf("Error writing backup index file: %w", err)
 	}
@@ -256,6 +317,9 @@ func backupWriteIndex(sourceInst instance.Instance, pool storagePools.Pool, opti
 	if err != nil {
 		return fmt.Errorf("Failed generating instance backup config: %w", err)
 	}
+
+	// Those allowed to export the instance may not be allowed to see the pool config.
+	config.StripPoolConfig()
 
 	indexInfo := backup.Info{
 		Name:             sourceInst.Name(),
@@ -389,7 +453,7 @@ func pruneExpiredInstanceBackups(ctx context.Context, s *state.State) error {
 	return nil
 }
 
-func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, projectName string, poolName string, volumeName string) error {
+func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, projectName string, poolName string, volumeName string, writer *io.PipeWriter) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "storage_volume": volumeName, "name": args.Name})
 	l.Debug("Volume backup started")
 	defer l.Debug("Volume backup finished")
@@ -403,37 +467,60 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 		return fmt.Errorf("Failed loading storage pool %q: %w", poolName, err)
 	}
 
-	// Ignore requests for optimized backups when pool driver doesn't support it.
-	if args.OptimizedStorage && !pool.Driver().Info().OptimizedBackups {
+	// Get the DB volume.
+	volume, err := storagePools.VolumeDBGet(pool, projectName, volumeName, drivers.VolumeTypeCustom)
+	if err != nil {
+		return fmt.Errorf("Failed getting volume record: %w", err)
+	}
+
+	contentDBType, err := storagePools.VolumeContentTypeNameToContentType(volume.ContentType)
+	if err != nil {
+		return err
+	}
+
+	contentType, err := storagePools.VolumeDBContentTypeToContentType(contentDBType)
+	if err != nil {
+		return err
+	}
+
+	// Ignore requests for optimized backups when pool driver doesn't support it, or when backing up ISO volumes.
+	if args.OptimizedStorage && (!pool.Driver().Info().OptimizedBackups || contentType == drivers.ContentTypeISO) {
 		args.OptimizedStorage = false
 	}
 
-	// Create the database entry.
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.CreateStoragePoolVolumeBackup(ctx, args)
-	})
-	if err != nil {
-		if errors.Is(err, db.ErrAlreadyDefined) {
-			return fmt.Errorf("Backup %q already exists", args.Name)
-		}
-
-		return fmt.Errorf("Failed creating backup record: %w", err)
-	}
-
-	reverter.Add(func() {
-		_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.DeleteStoragePoolVolumeBackup(ctx, args.Name)
-		})
-	})
-
 	var backupRow db.StoragePoolVolumeBackup
 
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		backupRow, err = tx.GetStoragePoolVolumeBackup(ctx, projectName, poolName, args.Name)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("Failed getting backup record: %w", err)
+	if args.Name == "" {
+		backupRow = args
+	} else {
+		// Create the database entry.
+		var backupID int
+
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupID, err = tx.CreateStoragePoolVolumeBackup(ctx, args)
+			return err
+		})
+		if err != nil {
+			if errors.Is(err, db.ErrAlreadyDefined) {
+				return fmt.Errorf("Backup %q already exists", args.Name)
+			}
+
+			return fmt.Errorf("Failed creating backup record: %w", err)
+		}
+
+		reverter.Add(func() {
+			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.DeleteStoragePoolVolumeBackup(ctx, backupID)
+			})
+		})
+
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupRow, err = tx.GetStoragePoolVolumeBackup(ctx, projectName, poolName, args.Name)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed getting backup record: %w", err)
+		}
 	}
 
 	// Detect compression method.
@@ -447,94 +534,110 @@ func volumeBackupCreate(s *state.State, args db.StoragePoolVolumeBackup, project
 		compress = s.GlobalConfig.BackupsCompressionAlgorithm()
 	}
 
-	// Create the target path if needed.
-	backupsPath := internalUtil.VarPath("backups", "custom", pool.Name(), project.StorageVolume(projectName, volumeName))
-	if !util.PathExists(backupsPath) {
-		err := os.MkdirAll(backupsPath, 0o700)
+	// Setup the writer.
+	var fileWriter io.WriteCloser
+
+	if writer == nil {
+		// Create the target path if needed.
+		backupsPath := internalUtil.VarPath("backups", "custom", pool.Name(), project.StorageVolume(projectName, volumeName))
+		if !util.PathExists(backupsPath) {
+			err := os.MkdirAll(backupsPath, 0o700)
+			if err != nil {
+				return err
+			}
+
+			reverter.Add(func() { _ = os.Remove(backupsPath) })
+		}
+
+		target := internalUtil.VarPath("backups", "custom", pool.Name(), project.StorageVolume(projectName, backupRow.Name))
+
+		l.Debug("Opening backup file for writing", logger.Ctx{"path": target})
+		fileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("Error opening backup file for writing %q: %w", target, err)
+		}
+
+		// Hold the stored backup to the project's disk budget.
+		fileWriter, err = backupQuotaWriter(s, projectName, fileWriter)
 		if err != nil {
 			return err
 		}
 
-		reverter.Add(func() { _ = os.Remove(backupsPath) })
+		reverter.Add(func() { _ = os.Remove(target) })
+	} else {
+		fileWriter = writer
 	}
 
-	target := internalUtil.VarPath("backups", "custom", pool.Name(), project.StorageVolume(projectName, backupRow.Name))
+	defer func() { _ = fileWriter.Close() }()
 
-	// Setup the tarball writer.
-	l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
-	tarFileWriter, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
-	}
+	// If dealing with an ISO volume, we want to return it unaltered.
+	if contentType == drivers.ContentTypeISO {
+		err = pool.BackupCustomVolume(projectName, volumeName, instancewriter.NewInstanceRawWriter(fileWriter), backupRow.OptimizedStorage, !backupRow.VolumeOnly, nil)
+		if err != nil {
+			return fmt.Errorf("Backup create: %w", err)
+		}
+	} else {
+		// Create the tarball.
+		tarPipeReader, tarPipeWriter := io.Pipe()
+		defer func() { _ = tarPipeWriter.Close() }() // Ensure that go routine below always ends.
 
-	defer func() { _ = tarFileWriter.Close() }()
-	reverter.Add(func() { _ = os.Remove(target) })
+		tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, nil)
 
-	// Create the tarball.
-	tarPipeReader, tarPipeWriter := io.Pipe()
-	defer func() { _ = tarPipeWriter.Close() }() // Ensure that go routine below always ends.
-	tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, nil)
+		// Setup tar writer go routine, with optional compression.
+		tarWriterRes := make(chan error, 1)
 
-	// Setup tar writer go routine, with optional compression.
-	tarWriterRes := make(chan error)
-	var compressErr error
+		go func(resCh chan<- error) {
+			l.Debug("Started backup tarball writer")
+			defer l.Debug("Finished backup tarball writer")
 
-	go func(resCh chan<- error) {
-		l.Debug("Started backup tarball writer")
-		defer l.Debug("Finished backup tarball writer")
-		if compress != "none" {
-			compressErr = compressFile(compress, tarPipeReader, tarFileWriter)
-
-			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if compressErr != nil {
-				_ = tarPipeWriter.Close()
+			var err error
+			if compress != "none" {
+				err = compressFile(compress, tarPipeReader, fileWriter)
+			} else {
+				_, err = io.Copy(fileWriter, tarPipeReader)
 			}
-		} else {
-			_, err = io.Copy(tarFileWriter, tarPipeReader)
+
+			// On failure, fail any further tarball writes to end the export.
+			if err != nil {
+				_ = tarPipeReader.CloseWithError(err)
+			}
+
+			resCh <- err
+		}(tarWriterRes)
+
+		// Write index file.
+		l.Debug("Adding backup index file")
+		err = volumeBackupWriteIndex(projectName, volumeName, pool, backupRow.OptimizedStorage, !backupRow.VolumeOnly, tarWriter)
+		if err != nil {
+			return fmt.Errorf("Error writing backup index file: %w", err)
 		}
 
-		resCh <- err
-	}(tarWriterRes)
+		err = pool.BackupCustomVolume(projectName, volumeName, tarWriter, backupRow.OptimizedStorage, !backupRow.VolumeOnly, nil)
+		if err != nil {
+			return fmt.Errorf("Backup create: %w", err)
+		}
 
-	// Write index file.
-	l.Debug("Adding backup index file")
-	err = volumeBackupWriteIndex(projectName, volumeName, pool, backupRow.OptimizedStorage, !backupRow.VolumeOnly, tarWriter)
+		// Close off the tarball file.
+		err = tarWriter.Close()
+		if err != nil {
+			return fmt.Errorf("Error closing tarball writer: %w", err)
+		}
 
-	// Check compression errors.
-	if compressErr != nil {
-		return compressErr
+		// Close off the pipe writer (this will end the go routine above).
+		err = tarPipeWriter.Close()
+		if err != nil {
+			return fmt.Errorf("Error closing tarball pipe writer: %w", err)
+		}
+
+		err = <-tarWriterRes
+		if err != nil {
+			return fmt.Errorf("Error writing tarball: %w", err)
+		}
 	}
 
-	// Check backupWriteIndex for errors.
+	err = fileWriter.Close()
 	if err != nil {
-		return fmt.Errorf("Error writing backup index file: %w", err)
-	}
-
-	err = pool.BackupCustomVolume(projectName, volumeName, tarWriter, backupRow.OptimizedStorage, !backupRow.VolumeOnly, nil)
-	if err != nil {
-		return fmt.Errorf("Backup create: %w", err)
-	}
-
-	// Close off the tarball file.
-	err = tarWriter.Close()
-	if err != nil {
-		return fmt.Errorf("Error closing tarball writer: %w", err)
-	}
-
-	// Close off the tarball pipe writer (this will end the go routine above).
-	err = tarPipeWriter.Close()
-	if err != nil {
-		return fmt.Errorf("Error closing tarball pipe writer: %w", err)
-	}
-
-	err = <-tarWriterRes
-	if err != nil {
-		return fmt.Errorf("Error writing tarball: %w", err)
-	}
-
-	err = tarFileWriter.Close()
-	if err != nil {
-		return fmt.Errorf("Error closing tar file: %w", err)
+		return fmt.Errorf("Error closing backup file: %w", err)
 	}
 
 	reverter.Success()
@@ -642,7 +745,7 @@ func pruneExpiredStorageVolumeBackups(ctx context.Context, s *state.State) error
 	return nil
 }
 
-func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, projectName string, poolName string, bucketName string) error {
+func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, projectName string, poolName string, bucketName string, writer *io.PipeWriter) error {
 	l := logger.AddContext(logger.Ctx{"project": projectName, "storage_bucket": bucketName, "name": args.Name})
 	l.Debug("Bucket backup started")
 	defer l.Debug("Bucket backup finished")
@@ -655,31 +758,39 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 		return fmt.Errorf("Failed loading storage pool %q: %w", poolName, err)
 	}
 
-	// Create the database entry
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		return tx.CreateStoragePoolBucketBackup(ctx, args)
-	})
-	if err != nil {
-		if errors.Is(err, db.ErrAlreadyDefined) {
-			return fmt.Errorf("Backup %q already exists", args.Name)
+	var backupRow db.StoragePoolBucketBackup
+
+	if args.Name == "" {
+		backupRow = args
+	} else {
+		// Create the database entry
+		var backupID int
+
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupID, err = tx.CreateStoragePoolBucketBackup(ctx, args)
+			return err
+		})
+		if err != nil {
+			if errors.Is(err, db.ErrAlreadyDefined) {
+				return fmt.Errorf("Backup %q already exists", args.Name)
+			}
+
+			return fmt.Errorf("Failed creating backup record: %w", err)
 		}
 
-		return fmt.Errorf("Failed creating backup record: %w", err)
-	}
-
-	reverter.Add(func() {
-		_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
-			return tx.DeleteStoragePoolBucketBackup(ctx, args.Name)
+		reverter.Add(func() {
+			_ = s.DB.Cluster.Transaction(context.Background(), func(ctx context.Context, tx *db.ClusterTx) error {
+				return tx.DeleteStoragePoolBucketBackup(ctx, backupID)
+			})
 		})
-	})
 
-	var backupRow db.StoragePoolBucketBackup
-	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
-		backupRow, err = tx.GetStoragePoolBucketBackup(ctx, projectName, poolName, args.Name)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("Failed getting backup record: %w", err)
+		err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+			backupRow, err = tx.GetStoragePoolBucketBackup(ctx, projectName, poolName, args.Name)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("Failed getting backup record: %w", err)
+		}
 	}
 
 	// Detect compression method
@@ -693,28 +804,41 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 		compress = s.GlobalConfig.BackupsCompressionAlgorithm()
 	}
 
-	// Create the target path if needed.
-	backupsPath := internalUtil.VarPath("backups", "buckets", pool.Name(), project.StorageBucket(projectName, bucketName))
-	if !util.PathExists(backupsPath) {
-		err := os.MkdirAll(backupsPath, 0o700)
+	// Setup the tarball writer.
+	var tarFileWriter io.WriteCloser
+
+	if writer == nil {
+		// Create the target path if needed.
+		backupsPath := internalUtil.VarPath("backups", "buckets", pool.Name(), project.StorageBucket(projectName, bucketName))
+		if !util.PathExists(backupsPath) {
+			err := os.MkdirAll(backupsPath, 0o700)
+			if err != nil {
+				return err
+			}
+
+			reverter.Add(func() { _ = os.Remove(backupsPath) })
+		}
+
+		target := internalUtil.VarPath("backups", "buckets", pool.Name(), project.StorageBucket(projectName, backupRow.Name))
+
+		l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
+		tarFileWriter, err = os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
+		}
+
+		// Hold the stored backup to the project's disk budget.
+		tarFileWriter, err = backupQuotaWriter(s, projectName, tarFileWriter)
 		if err != nil {
 			return err
 		}
 
-		reverter.Add(func() { _ = os.Remove(backupsPath) })
-	}
-
-	target := internalUtil.VarPath("backups", "buckets", pool.Name(), project.StorageBucket(projectName, backupRow.Name))
-
-	// Setup the tarball writer.
-	l.Debug("Opening backup tarball for writing", logger.Ctx{"path": target})
-	tarFileWriter, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("Error opening backup tarball for writing %q: %w", target, err)
+		reverter.Add(func() { _ = os.Remove(target) })
+	} else {
+		tarFileWriter = writer
 	}
 
 	defer func() { _ = tarFileWriter.Close() }()
-	reverter.Add(func() { _ = os.Remove(target) })
 
 	// Create the tarball.
 	tarPipeReader, tarPipeWriter := io.Pipe()
@@ -722,21 +846,22 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 	tarWriter := instancewriter.NewInstanceTarWriter(tarPipeWriter, nil)
 
 	// Setup tar writer go routine, with optional compression.
-	tarWriterRes := make(chan error)
-	var compressErr error
+	tarWriterRes := make(chan error, 1)
 
 	go func(resCh chan<- error) {
 		l.Debug("Started backup tarball writer")
 		defer l.Debug("Finished backup tarball writer")
-		if compress != "none" {
-			compressErr = compressFile(compress, tarPipeReader, tarFileWriter)
 
-			// If a compression error occurred, close the tarPipeWriter to end the export.
-			if compressErr != nil {
-				_ = tarPipeWriter.Close()
-			}
+		var err error
+		if compress != "none" {
+			err = compressFile(compress, tarPipeReader, tarFileWriter)
 		} else {
 			_, err = io.Copy(tarFileWriter, tarPipeReader)
+		}
+
+		// On failure, fail any further tarball writes to end the export.
+		if err != nil {
+			_ = tarPipeReader.CloseWithError(err)
 		}
 
 		resCh <- err
@@ -745,13 +870,6 @@ func bucketBackupCreate(s *state.State, args db.StoragePoolBucketBackup, project
 	// Write index file.
 	l.Debug("Adding backup index file")
 	err = bucketBackupWriteIndex(projectName, bucketName, pool, tarWriter)
-
-	// Check compression errors.
-	if compressErr != nil {
-		return compressErr
-	}
-
-	// Check backupWriteIndex for errors.
 	if err != nil {
 		return fmt.Errorf("Error writing backup index file: %w", err)
 	}

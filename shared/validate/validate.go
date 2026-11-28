@@ -2,6 +2,7 @@ package validate
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -149,6 +150,20 @@ func IsPriority(value string) error {
 	return nil
 }
 
+// IsOOMPriority validates priority number.
+func IsOOMPriority(value string) error {
+	valueInt, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return fmt.Errorf("Invalid value for an integer %q", value)
+	}
+
+	if valueInt < -1000 || valueInt > 1000 {
+		return fmt.Errorf("Invalid value for a limit %q. Must be between -1000 and 1000", value)
+	}
+
+	return nil
+}
+
 // IsBool validates if string can be understood as a bool.
 func IsBool(value string) error {
 	if !slices.Contains([]string{"true", "false", "yes", "no", "1", "0", "on", "off"}, strings.ToLower(value)) {
@@ -246,6 +261,26 @@ func IsNetworkMAC(value string) error {
 	// Check is valid Ethernet MAC length and delimiter.
 	if err != nil || len(value) != 17 || strings.ContainsAny(value, "-.") {
 		return errors.New("Invalid MAC address, must be 6 bytes of hex separated by colons")
+	}
+
+	return nil
+}
+
+// IsHardwareAddress validates whether the string is a hardware address of any length.
+func IsHardwareAddress(value string) error {
+	_, err := net.ParseMAC(value)
+	if err != nil {
+		return errors.New("Invalid hardware address")
+	}
+
+	return nil
+}
+
+// IsMACPattern validates whether the string is a MAC address pattern.
+func IsMACPattern(value string) error {
+	match, _ := regexp.MatchString(`^(?:[0-9a-fA-FxX]{2}:){5}[0-9a-fA-FxX]{2}$`, value)
+	if !match {
+		return errors.New("Invalid MAC address pattern, must be 6 bytes (hex characters or `x` to denote a wildcard) separated by colons")
 	}
 
 	return nil
@@ -549,7 +584,7 @@ func IsAPIName(value string, allowSlashes bool) error {
 	}
 
 	// Check for special URL characters.
-	reservedChars := []string{"?", "&", "+", "\"", "'", "`", "*"}
+	reservedChars := []string{"$", "?", "&", "+", "\"", "'", "`", "*"}
 	if !allowSlashes {
 		reservedChars = append(reservedChars, "/")
 	}
@@ -561,7 +596,7 @@ func IsAPIName(value string, allowSlashes bool) error {
 	}
 
 	// Check beginning and end.
-	match, err := regexp.MatchString(`^[a-zA-Z0-9]+.*[a-zA-Z0-9]+$`, value)
+	match, err := regexp.MatchString(`^[a-zA-Z0-9]+(.*[a-zA-Z0-9]+)?$`, value)
 	if err != nil {
 		return err
 	}
@@ -583,6 +618,16 @@ func IsUUID(value string) error {
 	return nil
 }
 
+// IsSHA256 validates whether a value is a SHA-256 hash in hex form.
+func IsSHA256(value string) error {
+	match, _ := regexp.MatchString(`^[0-9a-f]{64}$`, value)
+	if !match {
+		return errors.New("Invalid SHA-256 hash")
+	}
+
+	return nil
+}
+
 // IsPCIAddress validates whether a value is a PCI address.
 func IsPCIAddress(value string) error {
 	match, _ := regexp.MatchString(`^(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$`, value)
@@ -595,11 +640,12 @@ func IsPCIAddress(value string) error {
 
 // IsCompressionAlgorithm validates whether a value is a valid compression algorithm and is available on the system.
 func IsCompressionAlgorithm(value string) error {
+	// none doesn't need any checking.
 	if value == "none" {
 		return nil
 	}
 
-	// Going to look up tar2sqfs executable binary
+	// Going to look up tar2sqfs executable binary.
 	if value == "squashfs" {
 		value = "tar2sqfs"
 	}
@@ -610,8 +656,40 @@ func IsCompressionAlgorithm(value string) error {
 		return err
 	}
 
+	if len(fields) == 0 {
+		return errors.New("Invalid compressor provided")
+	}
+
+	// Only allow known-safe arguments (compression levels) to avoid argument injection.
+	allowedArgs := []string{"-1", "-2", "-3", "-4", "-5", "-6", "-7", "-8", "-9", "--rsyncable"}
+	for _, arg := range fields[1:] {
+		if !slices.Contains(allowedArgs, arg) {
+			return fmt.Errorf("Compression algorithm argument %q isn't allowed", arg)
+		}
+	}
+
+	// Check that we're dealing with a supported option.
+	if !slices.Contains([]string{
+		"bzip2",
+		"gzip",
+		"lzma",
+		"pigz",
+		"pzstd",
+		"pxz",
+		"tar2sqfs",
+		"xz",
+		"zstd",
+	}, fields[0]) {
+		return fmt.Errorf("Compression algorithm %q isn't currently supported", fields[0])
+	}
+
+	// Check that the command exists on the system.
 	_, err = exec.LookPath(fields[0])
-	return err
+	if err != nil {
+		return fmt.Errorf("Compression algorithm %q isn't supported on this system", fields[0])
+	}
+
+	return nil
 }
 
 // IsArchitecture validates whether the value is a valid architecture name.
@@ -638,6 +716,10 @@ func IsCron(aliases []string) func(value string) error {
 		// Can be comma+space separated (just commas are valid cron pattern).
 		value = strings.ToLower(value)
 		triggers := strings.Split(value, ", ")
+		if len(triggers) > 64 {
+			return errors.New("Too many cron expressions, at most 64 are allowed")
+		}
+
 		for _, trigger := range triggers {
 			err := isValid(trigger)
 			if err != nil {
@@ -838,6 +920,9 @@ func IsYAML(value string) error {
 	return nil
 }
 
+// maxCPUSetSize bounds the entries a CPU set may expand to.
+const maxCPUSetSize = 65536
+
 // IsValidCPUSet checks value is a valid CPU set.
 func IsValidCPUSet(value string) error {
 	// Validate the CPU set syntax.
@@ -859,6 +944,7 @@ func IsValidCPUSet(value string) error {
 	// Handle complex values.
 	cpus := make(map[int64]int)
 	chunks := strings.Split(value, ",")
+	count := int64(0)
 
 	for _, chunk := range chunks {
 		if strings.Contains(chunk, "-") {
@@ -875,6 +961,12 @@ func IsValidCPUSet(value string) error {
 
 			high, err := strconv.ParseInt(fields[1], 10, 64)
 			if err != nil {
+				return fmt.Errorf("Invalid cpuset value: %s", value)
+			}
+
+			// Refuse what no system can have before expanding.
+			count += high - low + 1
+			if high >= maxCPUSetSize || count > maxCPUSetSize {
 				return fmt.Errorf("Invalid cpuset value: %s", value)
 			}
 
@@ -927,4 +1019,14 @@ func IsMinimumDuration(minimum time.Duration) func(value string) error {
 
 		return nil
 	}
+}
+
+// IsBase64 validates whether the string is Base64 encoded.
+func IsBase64(value string) error {
+	_, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(value, "="))
+	if err != nil {
+		return fmt.Errorf("Invalid value for a base64 string %q: %w", value, err)
+	}
+
+	return nil
 }

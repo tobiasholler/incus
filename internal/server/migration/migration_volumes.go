@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"slices"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/lxc/incus/v6/internal/migration"
 	backupConfig "github.com/lxc/incus/v6/internal/server/backup/config"
 	"github.com/lxc/incus/v6/internal/server/operations"
@@ -107,11 +109,12 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range preferredType.Features {
-			if feature == "compress" {
+			switch feature {
+			case "compress":
 				features.Compress = &hasFeature
-			} else if feature == migration.ZFSFeatureMigrationHeader {
+			case migration.ZFSFeatureMigrationHeader:
 				features.MigrationHeader = &hasFeature
-			} else if feature == migration.ZFSFeatureZvolFilesystems {
+			case migration.ZFSFeatureZvolFilesystems:
 				features.HeaderZvols = &hasFeature
 			}
 		}
@@ -127,11 +130,12 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range preferredType.Features {
-			if feature == migration.BTRFSFeatureMigrationHeader {
+			switch feature {
+			case migration.BTRFSFeatureMigrationHeader:
 				features.MigrationHeader = &hasFeature
-			} else if feature == migration.BTRFSFeatureSubvolumes {
+			case migration.BTRFSFeatureSubvolumes:
 				features.HeaderSubvolumes = &hasFeature
-			} else if feature == migration.BTRFSFeatureSubvolumeUUIDs {
+			case migration.BTRFSFeatureSubvolumeUUIDs:
 				features.HeaderSubvolumeUuids = &hasFeature
 			}
 		}
@@ -153,13 +157,14 @@ func TypesToHeader(types ...Type) *migration.MigrationHeader {
 		}
 
 		for _, feature := range t.Features {
-			if feature == "xattrs" {
+			switch feature {
+			case "xattrs":
 				features.Xattrs = &hasFeature
-			} else if feature == "delete" {
+			case "delete":
 				features.Delete = &hasFeature
-			} else if feature == "compress" {
+			case "compress":
 				features.Compress = &hasFeature
-			} else if feature == "bidirectional" {
+			case "bidirectional":
 				features.Bidirectional = &hasFeature
 			}
 		}
@@ -193,11 +198,12 @@ func MatchTypes(offer *migration.MigrationHeader, fallbackType migration.Migrati
 
 			// We got a match, now extract the relevant offered features.
 			var offeredFeatures []string
-			if offerFSType == migration.MigrationFSType_ZFS {
+			switch offerFSType {
+			case migration.MigrationFSType_ZFS:
 				offeredFeatures = offer.GetZfsFeaturesSlice()
-			} else if offerFSType == migration.MigrationFSType_BTRFS {
+			case migration.MigrationFSType_BTRFS:
 				offeredFeatures = offer.GetBtrfsFeaturesSlice()
-			} else if offerFSType == migration.MigrationFSType_RSYNC {
+			case migration.MigrationFSType_RSYNC:
 				offeredFeatures = offer.GetRsyncFeaturesSlice()
 			}
 
@@ -247,11 +253,42 @@ func MatchTypes(offer *migration.MigrationHeader, fallbackType migration.Migrati
 	return matchedTypes, nil
 }
 
-func progressWrapperRender(op *operations.Operation, key string, description string, progressInt int64, speedInt int64) {
-	meta := op.Metadata()
-	if meta == nil {
-		meta = make(map[string]any)
+// RequestedSnapshots returns the requested snapshot names that were offered, the target can't add any.
+func RequestedSnapshots(offered []string, requested []string) []string {
+	snapshots := make([]string, 0, len(requested))
+	for _, name := range requested {
+		if slices.Contains(offered, name) {
+			snapshots = append(snapshots, name)
+		}
 	}
+
+	return snapshots
+}
+
+// VolumeSnapshotToProtobuf converts an api.StorageVolumeSnapshot into a migration.Snapshot.
+func VolumeSnapshotToProtobuf(vol *api.StorageVolumeSnapshot) *migration.Snapshot {
+	config := []*migration.Config{}
+	for k, v := range vol.Config {
+		kCopy := string(k)
+		vCopy := string(v)
+		config = append(config, &migration.Config{Key: &kCopy, Value: &vCopy})
+	}
+
+	return &migration.Snapshot{
+		Name:         &vol.Name,
+		LocalConfig:  config,
+		Profiles:     []string{},
+		Ephemeral:    new(false),
+		LocalDevices: []*migration.Device{},
+		Architecture: proto.Int32(0),
+		Stateful:     new(false),
+		CreationDate: new(vol.CreatedAt.UnixNano()),
+		ExpiryDate:   new(vol.CreatedAt.UnixNano()),
+	}
+}
+
+func progressWrapperRender(op *operations.Operation, key string, description string, progressInt int64, speedInt int64) {
+	meta := map[string]any{}
 
 	progress := fmt.Sprintf("%s (%s/s)", units.GetByteSizeString(progressInt, 2), units.GetByteSizeString(speedInt, 2))
 	if description != "" {
@@ -260,7 +297,7 @@ func progressWrapperRender(op *operations.Operation, key string, description str
 
 	if meta[key] != progress {
 		meta[key] = progress
-		_ = op.UpdateMetadata(meta)
+		_ = op.ExtendMetadata(meta)
 	}
 }
 

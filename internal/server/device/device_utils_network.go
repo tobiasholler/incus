@@ -24,6 +24,7 @@ import (
 	"github.com/lxc/incus/v6/internal/server/ip"
 	"github.com/lxc/incus/v6/internal/server/network"
 	"github.com/lxc/incus/v6/internal/server/state"
+	"github.com/lxc/incus/v6/shared/api"
 	"github.com/lxc/incus/v6/shared/logger"
 	"github.com/lxc/incus/v6/shared/revert"
 	"github.com/lxc/incus/v6/shared/units"
@@ -87,6 +88,32 @@ func NetworkSetDevMAC(devName string, mac string) error {
 	return nil
 }
 
+// networkNICUsesVLANDevice checks whether a NIC uses the given parent and VLAN, resolving managed networks.
+func networkNICUsesVLANDevice(s *state.State, dev deviceConfig.Device, parent string, vlanID string, networks map[string]map[string]string) bool {
+	if dev["type"] != "nic" {
+		return false
+	}
+
+	devParent := dev["parent"]
+	devVLAN := dev["vlan"]
+	if dev["network"] != "" {
+		netConfig, found := networks[dev["network"]]
+		if !found {
+			n, err := network.LoadByName(s, api.ProjectDefaultName, dev["network"])
+			if err == nil {
+				netConfig = n.Config()
+			}
+
+			networks[dev["network"]] = netConfig
+		}
+
+		devParent = netConfig["parent"]
+		devVLAN = netConfig["vlan"]
+	}
+
+	return devParent == parent && devVLAN == vlanID
+}
+
 // networkRemoveInterfaceIfNeeded removes a network interface by name but only if no other instance is using it.
 func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current instance.Instance, parent string, vlanID string) error {
 	// Check if it's used by another instance.
@@ -95,13 +122,14 @@ func networkRemoveInterfaceIfNeeded(state *state.State, nic string, current inst
 		return err
 	}
 
+	networks := map[string]map[string]string{}
 	for _, inst := range instances {
 		if inst.Name() == current.Name() && inst.Project().Name == current.Project().Name {
 			continue
 		}
 
 		for devName, dev := range inst.ExpandedDevices() {
-			if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+			if !networkNICUsesVLANDevice(state, dev, parent, vlanID, networks) {
 				continue
 			}
 
@@ -133,9 +161,10 @@ func networkCreateVlanDeviceIfNeeded(state *state.State, parent string, vlanDevi
 			return "", err
 		}
 
+		networks := map[string]map[string]string{}
 		for _, inst := range instances {
 			for devName, dev := range inst.ExpandedDevices() {
-				if dev["type"] != "nic" || dev["vlan"] != vlanID || dev["parent"] != parent {
+				if !networkNICUsesVLANDevice(state, dev, parent, vlanID, networks) {
 					continue
 				}
 
@@ -167,7 +196,25 @@ func networkSnapshotPhysicalNIC(hostName string, volatile map[string]string) err
 	}
 
 	volatile["last_state.hwaddr"] = mac
+
+	// Store the kind of device so that what comes back can be compared against it.
+	linkInfo, err := ip.LinkByName(hostName)
+	if err != nil {
+		return err
+	}
+
+	volatile["last_state.kind"] = networkLinkKind(linkInfo)
+
 	return nil
+}
+
+// networkLinkKind returns the kind of a link, using "physical" for those which don't have one.
+func networkLinkKind(linkInfo ip.LinkInfo) string {
+	if linkInfo.Kind == "" {
+		return "physical"
+	}
+
+	return linkInfo.Kind
 }
 
 // networkRestorePhysicalNIC restores NIC properties from volatile to what they were before it was attached.
@@ -175,6 +222,19 @@ func networkRestorePhysicalNIC(hostName string, volatile map[string]string) erro
 	// If we created the "physical" device and then it should be removed.
 	if util.IsTrue(volatile["last_state.created"]) {
 		return network.InterfaceRemove(hostName)
+	}
+
+	// Refuse a device of another kind handed back in place of the one the instance was given.
+	if volatile["last_state.kind"] != "" {
+		linkInfo, err := ip.LinkByName(hostName)
+		if err != nil {
+			return fmt.Errorf("Failed to get link info for %q: %w", hostName, err)
+		}
+
+		if networkLinkKind(linkInfo) != volatile["last_state.kind"] {
+			_ = network.InterfaceRemove(hostName)
+			return fmt.Errorf("Interface %q isn't the device given to the instance", hostName)
+		}
 	}
 
 	// Bring the interface down, as this is sometimes needed to change settings on the nic.
@@ -356,9 +416,11 @@ func networkCreateTap(hostName string, m deviceConfig.Device) (uint32, error) {
 
 	mtu = max(instanceMTU, parentMTU)
 
-	err = NetworkSetDevMTU(hostName, mtu)
-	if err != nil {
-		return 0, fmt.Errorf("Failed to set the MTU %d: %w", mtu, err)
+	if mtu > 0 {
+		err = NetworkSetDevMTU(hostName, mtu)
+		if err != nil {
+			return 0, fmt.Errorf("Failed to set the MTU %d: %w", mtu, err)
+		}
 	}
 
 	// Set TX queue length on both ends.
@@ -400,6 +462,54 @@ func networkVethFillFromVolatile(device deviceConfig.Device, volatile map[string
 	if device["hwaddr"] == "" {
 		device["hwaddr"] = volatile["hwaddr"]
 	}
+}
+
+// nicCheckRestrictedRoutes checks a NIC's host-side routes against the project's restricted.networks.subnets.
+func nicCheckRestrictedRoutes(p api.Project, config deviceConfig.Device, networkName string) error {
+	if !util.IsTrue(p.Config["restricted"]) || p.Config["restricted.devices.nic"] == "allow" {
+		return nil
+	}
+
+	var err error
+	var routes []*net.IPNet
+	for _, k := range []string{"ipv4.routes", "ipv6.routes", "ipv4.routes.external", "ipv6.routes.external"} {
+		if config[k] == "" {
+			continue
+		}
+
+		routes, err = network.SubnetParseAppend(routes, util.SplitNTrimSpace(config[k], ",", -1, false)...)
+		if err != nil {
+			return err
+		}
+	}
+
+	if len(routes) == 0 {
+		return nil
+	}
+
+	// Only the subnets listed for this network apply.
+	var allowed []*net.IPNet
+	for _, subnetRaw := range util.SplitNTrimSpace(p.Config["restricted.networks.subnets"], ",", -1, true) {
+		subnetNetwork, subnetStr, ok := strings.Cut(subnetRaw, ":")
+		if !ok || subnetNetwork != networkName {
+			continue
+		}
+
+		_, subnet, err := net.ParseCIDR(subnetStr)
+		if err != nil {
+			return err
+		}
+
+		allowed = append(allowed, subnet)
+	}
+
+	for _, route := range routes {
+		if !slices.ContainsFunc(allowed, func(subnet *net.IPNet) bool { return network.SubnetContains(subnet, route) }) {
+			return fmt.Errorf("Route %q not allowed in project", route.String())
+		}
+	}
+
+	return nil
 }
 
 // networkNICRouteAdd applies any static host-side routes configured for an instance NIC.
@@ -609,12 +719,12 @@ func networkSetupHostVethLimits(d *deviceCommon, oldConfig deviceConfig.Device, 
 
 // networkClearHostVethLimits clears any network rate limits to the veth device specified in the config.
 func networkClearHostVethLimits(d *deviceCommon) error {
-	err := d.state.Firewall.InstanceClearNetPrio(d.inst.Project().Name, d.inst.Name(), d.config["host_name"])
-	if err != nil {
-		return err
+	// Detached NICs cannot be cleaned up this way.
+	if !util.IsTrueOrEmpty(d.config["attached"]) {
+		return nil
 	}
 
-	return nil
+	return d.state.Firewall.InstanceClearNetPrio(d.inst.Project().Name, d.inst.Name(), d.config["host_name"])
 }
 
 // networkValidGateway validates the gateway value.
@@ -706,7 +816,7 @@ func networkSRIOVParentVFInfo(vfParent string, vfID int) (ip.VirtFuncInfo, error
 }
 
 // networkSRIOVSetupVF configures a SR-IOV virtual function (VF) on the parent (PF) and stores original properties
-// of the PF and VF devices into voltatile for restoration on detach.
+// of the PF and VF devices into volatile for restoration on detach.
 // The useSpoofCheck argument controls whether to use the spoof check feature for the VF on the parent device.
 // If this is false then "security.mac_filtering" must not be enabled.
 // Returns VF PCI device info and IOMMU group number for VMs.
@@ -728,6 +838,11 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 	volatile["last_state.vf.id"] = fmt.Sprintf("%d", vfID)
 	volatile["last_state.vf.vlan"] = fmt.Sprintf("%d", vfInfo.VLAN)
 	volatile["last_state.vf.spoofcheck"] = fmt.Sprintf("%t", vfInfo.SpoofCheck)
+
+	// Only persist trust state if it's supported by the NIC.
+	if vfInfo.Trusted != ^uint32(0) {
+		volatile["last_state.vf.trusted"] = fmt.Sprintf("%d", vfInfo.Trusted)
+	}
 
 	// Record the host interface we represents the VF device which we will move into instance.
 	volatile["host_name"] = vfDevice
@@ -759,6 +874,20 @@ func networkSRIOVSetupVF(d deviceCommon, vfParent string, vfDevice string, vfID 
 		err := link.SetVfVlan(volatile["last_state.vf.id"], d.config["vlan"])
 		if err != nil {
 			return vfPCIDev, 0, fmt.Errorf("Failed setting VLAN for VF %q: %w", volatile["last_state.vf.id"], err)
+		}
+	}
+
+	// Setup VF trust setting if specified
+	if d.config["security.trusted"] != "" {
+		if vfInfo.Trusted == ^uint32(0) {
+			return vfPCIDev, 0, fmt.Errorf("Failed setting trusted for vf %q: The driver reported missing support for this feature", volatile["last_state.vf.id"])
+		}
+
+		link := &ip.Link{Name: vfParent}
+		toSet := util.IsTrue(d.config["security.trusted"])
+		err = link.SetVfTrusted(volatile["last_state.vf.id"], toSet)
+		if err != nil {
+			return vfPCIDev, 0, fmt.Errorf("Failed setting trusted to %t for VF %q: %w", toSet, volatile["last_state.vf.id"], err)
 		}
 	}
 
@@ -922,6 +1051,16 @@ func networkSRIOVRestoreVF(d deviceCommon, useSpoofCheck bool, volatile map[stri
 		}
 	}
 
+	// Reset VF trusted if specified.
+	if volatile["last_state.vf.trusted"] != "" {
+		mode := util.IsTrue(volatile["last_state.vf.trusted"])
+		link := &ip.Link{Name: parent}
+		err := link.SetVfTrusted(volatile["last_state.vf.id"], mode)
+		if err != nil && d.config["security.trusted"] != "" {
+			return err
+		}
+	}
+
 	// Bind VF device onto the host so that the settings will take effect.
 	err = networkPCIBindWaitInterface(vfPCIDev, volatile["host_name"])
 	if err != nil {
@@ -978,7 +1117,7 @@ func networkPCIBindWaitInterface(pciDev pcidev.Device, ifName string) error {
 
 // networkSRIOVSetupContainerVFNIC configures the VF NIC interface ready for moving into container.
 // It configures the MAC address and MTU, then brings the interface up.
-func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) error {
+func networkSRIOVSetupContainerVFNIC(hostName string, macPattern string, config map[string]string) error {
 	// Set the MAC address.
 	if config["hwaddr"] != "" {
 		hwaddr, err := net.ParseMAC(config["hwaddr"])
@@ -986,8 +1125,18 @@ func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) 
 			return fmt.Errorf("Failed parsing MAC address %q: %w", config["hwaddr"], err)
 		}
 
+		// Retry a few times as some vendors take a little while to initialize.
 		link := &ip.Link{Name: hostName}
-		err = link.SetAddress(hwaddr)
+
+		for range 10 {
+			err = link.SetAddress(hwaddr)
+			if err == nil {
+				break
+			}
+
+			time.Sleep(500 * time.Millisecond)
+		}
+
 		if err != nil {
 			return fmt.Errorf("Failed setting MAC address %q on %q: %w", config["hwaddr"], hostName, err)
 		}
@@ -1031,7 +1180,7 @@ func networkSRIOVSetupContainerVFNIC(hostName string, config map[string]string) 
 		}
 
 		// Try using a random MAC address and bringing interface up.
-		randMAC, err := instance.DeviceNextInterfaceHWAddr()
+		randMAC, err := instance.DeviceNextInterfaceHWAddr(macPattern)
 		if err != nil {
 			return fmt.Errorf("Failed generating random MAC for VF %q: %w", hostName, err)
 		}
@@ -1135,6 +1284,9 @@ func isIPAvailable(ctx context.Context, address net.IP, parentInterface string) 
 	return false, nil
 }
 
+// networkVLANListMax bounds a VLAN list to the number of VLAN IDs.
+const networkVLANListMax = 4095
+
 // networkVLANListExpand takes in a list of raw VLAN values (string) that includes
 // different VLAN formats ("number" and "start-end") and convert them into a list of
 // expanded VLAN values in integer.
@@ -1144,6 +1296,11 @@ func networkVLANListExpand(rawVLANValues []string) ([]int, error) {
 		start, count, err := validate.ParseNetworkVLANRange(vlan)
 		if err != nil {
 			return nil, err
+		}
+
+		// There are only so many VLAN IDs.
+		if len(networkVLANList)+count > networkVLANListMax {
+			return nil, fmt.Errorf("Too many VLAN IDs (maximum is %d)", networkVLANListMax)
 		}
 
 		for i := start; i < start+count; i++ {

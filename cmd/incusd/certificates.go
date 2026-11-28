@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -37,6 +38,7 @@ import (
 	"github.com/lxc/incus/v6/shared/api"
 	"github.com/lxc/incus/v6/shared/logger"
 	localtls "github.com/lxc/incus/v6/shared/tls"
+	"github.com/lxc/incus/v6/shared/util"
 )
 
 var certificatesCmd = APIEndpoint{
@@ -242,9 +244,6 @@ func updateCertificateCache(d *Daemon) {
 
 	logger.Debug("Refreshing trusted certificate cache")
 
-	newCerts := map[certificate.Type]map[string]x509.Certificate{}
-	newProjects := map[string][]string{}
-
 	var certs []*api.Certificate
 	var dbCerts []dbCluster.Certificate
 	var localCerts []dbCluster.Certificate
@@ -261,42 +260,16 @@ func updateCertificateCache(d *Daemon) {
 			if err != nil {
 				return err
 			}
+
+			if c.Type == certificate.TypeServer {
+				localCerts = append(localCerts, c)
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		logger.Warn("Failed reading certificates from global database", logger.Ctx{"err": err})
 		return
-	}
-
-	for i, dbCert := range dbCerts {
-		_, found := newCerts[dbCert.Type]
-		if !found {
-			newCerts[dbCert.Type] = make(map[string]x509.Certificate)
-		}
-
-		certBlock, _ := pem.Decode([]byte(dbCert.Certificate))
-		if certBlock == nil {
-			logger.Warn("Failed decoding certificate", logger.Ctx{"name": dbCert.Name, "err": err})
-			continue
-		}
-
-		cert, err := x509.ParseCertificate(certBlock.Bytes)
-		if err != nil {
-			logger.Warn("Failed parsing certificate", logger.Ctx{"name": dbCert.Name, "err": err})
-			continue
-		}
-
-		newCerts[dbCert.Type][localtls.CertFingerprint(cert)] = *cert
-
-		if dbCert.Restricted {
-			newProjects[localtls.CertFingerprint(cert)] = certs[i].Projects
-		}
-
-		// Add server certs to list of certificates to store in local database to allow cluster restart.
-		if dbCert.Type == certificate.TypeServer {
-			localCerts = append(localCerts, dbCert)
-		}
 	}
 
 	// Write out the server certs to the local database to allow the cluster to restart.
@@ -309,7 +282,101 @@ func updateCertificateCache(d *Daemon) {
 		// continue functioning, and hopefully the write will succeed on next update.
 	}
 
-	d.clientCerts.SetCertificatesAndProjects(newCerts, newProjects)
+	oldCerts := d.clientCerts.GetAPICertificates()
+	d.clientCerts.SetCertificates(certs)
+
+	// Connections opened with a certificate that lost trust or changed scope end here.
+	changed := []string{}
+	for fingerprint, oldCert := range oldCerts {
+		newCert, ok := d.clientCerts.GetAPICertificates()[fingerprint]
+		if !ok {
+			changed = append(changed, fingerprint)
+			continue
+		}
+
+		// Gaining access doesn't need the connections closed.
+		lostProject := slices.ContainsFunc(oldCert.Projects, func(project string) bool {
+			return !slices.Contains(newCert.Projects, project)
+		})
+
+		if newCert.Restricted && (!oldCert.Restricted || lostProject) {
+			changed = append(changed, fingerprint)
+		}
+	}
+
+	if len(changed) == 0 {
+		return
+	}
+
+	match := func(protocol string, username string) bool {
+		return protocol == api.AuthenticationMethodTLS && slices.Contains(changed, username)
+	}
+
+	s.Events.CloseListeners(match)
+	response.CloseUpgradedConnections(func(r *http.Request) bool {
+		return match(requestIdentity(r))
+	})
+}
+
+// requestIdentity returns the protocol and user name a request was authenticated with.
+func requestIdentity(r *http.Request) (string, string) {
+	protocol, ok := r.Context().Value(request.CtxProtocol).(string)
+	if !ok {
+		return "", ""
+	}
+
+	username, ok := r.Context().Value(request.CtxUsername).(string)
+	if !ok {
+		return protocol, ""
+	}
+
+	return protocol, username
+}
+
+// certificateCacheProjectRemoved reloads the trust cache everywhere after a project name was deleted or renamed.
+func certificateCacheProjectRemoved(ctx context.Context, s *state.State, projectName string) error {
+	var stale *api.Certificate
+
+	err := s.DB.Cluster.Transaction(ctx, func(ctx context.Context, tx *db.ClusterTx) error {
+		dbCerts, err := dbCluster.GetCertificates(ctx, tx.Tx())
+		if err != nil {
+			return err
+		}
+
+		for _, dbCert := range dbCerts {
+			cert, err := dbCert.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			if slices.Contains(cert.Projects, projectName) {
+				stale = cert
+				return nil
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	// The cached project lists are what matter, the database link is already gone.
+	s.UpdateCertificateCache()
+
+	if stale == nil {
+		return nil
+	}
+
+	// Other members reload their cache on a certificate update notification.
+	notifier, err := cluster.NewNotifier(s, s.Endpoints.NetworkCert(), s.ServerCert(), cluster.NotifyAlive)
+	if err != nil {
+		return err
+	}
+
+	return notifier(func(client incus.InstanceServer) error {
+		return client.UpdateCertificate(stale.Fingerprint, stale.Writable(), "")
+	})
 }
 
 // updateCertificateCacheFromLocal loads trusted server certificates from local database into memory.
@@ -318,41 +385,65 @@ func updateCertificateCacheFromLocal(d *Daemon) error {
 
 	logger.Debug("Refreshing local trusted certificate cache")
 
-	newCerts := map[certificate.Type]map[string]x509.Certificate{}
-
+	var certs []*api.Certificate
 	var dbCerts []dbCluster.Certificate
 	var err error
 
 	err = s.DB.Node.Transaction(s.ShutdownCtx, func(ctx context.Context, tx *db.NodeTx) error {
 		dbCerts, err = tx.GetCertificates(ctx)
-		return err
+		if err != nil {
+			return err
+		}
+
+		certs = make([]*api.Certificate, len(dbCerts))
+		for i, c := range dbCerts {
+			certs[i], err = c.ToAPI(ctx, nil)
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("Failed reading certificates from local database: %w", err)
 	}
 
-	for _, dbCert := range dbCerts {
-		_, found := newCerts[dbCert.Type]
-		if !found {
-			newCerts[dbCert.Type] = make(map[string]x509.Certificate)
-		}
+	d.clientCerts.SetCertificates(certs)
+	return nil
+}
 
-		certBlock, _ := pem.Decode([]byte(dbCert.Certificate))
-		if certBlock == nil {
-			logger.Warn("Failed decoding certificate", logger.Ctx{"name": dbCert.Name, "err": err})
-			continue
-		}
-
-		cert, err := x509.ParseCertificate(certBlock.Bytes)
-		if err != nil {
-			logger.Warn("Failed parsing certificate", logger.Ctx{"name": dbCert.Name, "err": err})
-			continue
-		}
-
-		newCerts[dbCert.Type][localtls.CertFingerprint(cert)] = *cert
+// tokenOperationCheckExpiry fails if a token operation has expired.
+func tokenOperationCheckExpiry(s *state.State, op *api.Operation) error {
+	expiresAt, ok := op.Metadata["expiresAt"]
+	if !ok {
+		return nil
 	}
 
-	d.clientCerts.SetCertificates(newCerts)
+	var expiry time.Time
+
+	// Depending on whether it's a local operation or not, expiry will either be a time.Time or a string.
+	if s.ServerName == op.Location {
+		expiry, ok = expiresAt.(time.Time)
+		if !ok {
+			return api.StatusErrorf(http.StatusInternalServerError, "Invalid expiry metadata")
+		}
+	} else {
+		expiryStr, ok := expiresAt.(string)
+		if !ok {
+			return api.StatusErrorf(http.StatusInternalServerError, "Invalid expiry metadata")
+		}
+
+		var err error
+		expiry, err = time.Parse(time.RFC3339Nano, expiryStr)
+		if err != nil {
+			return api.StatusErrorf(http.StatusInternalServerError, "Invalid expiry metadata")
+		}
+	}
+
+	if time.Now().After(expiry) {
+		return api.StatusErrorf(http.StatusForbidden, "Token has expired")
+	}
 
 	return nil
 }
@@ -385,7 +476,7 @@ func clusterMemberJoinTokenValid(s *state.State, r *http.Request, projectName st
 			continue
 		}
 
-		if opServerName == joinToken.ServerName && opSecret == joinToken.Secret {
+		if opServerName == joinToken.ServerName && util.CompareSecret(opSecret, joinToken.Secret) {
 			foundOp = op
 			break
 		}
@@ -398,21 +489,9 @@ func clusterMemberJoinTokenValid(s *state.State, r *http.Request, projectName st
 			return nil, fmt.Errorf("Failed to cancel operation %q: %w", foundOp.ID, err)
 		}
 
-		expiresAt, ok := foundOp.Metadata["expiresAt"]
-		if ok {
-			var expiry time.Time
-
-			// Depending on whether it's a local operation or not, expiry will either be a time.Time or a string.
-			if s.ServerName == foundOp.Location {
-				expiry, _ = expiresAt.(time.Time)
-			} else {
-				expiry, _ = time.Parse(time.RFC3339Nano, expiresAt.(string))
-			}
-
-			// Check if token has expired.
-			if time.Now().After(expiry) {
-				return nil, api.StatusErrorf(http.StatusForbidden, "Token has expired")
-			}
+		err = tokenOperationCheckExpiry(s, foundOp)
+		if err != nil {
+			return nil, err
 		}
 
 		return foundOp, nil
@@ -441,7 +520,7 @@ func certificateTokenValid(s *state.State, r *http.Request, addToken *api.Certif
 			continue
 		}
 
-		if opSecret == addToken.Secret {
+		if util.CompareSecret(opSecret, addToken.Secret) {
 			foundOp = op
 			break
 		}
@@ -454,14 +533,9 @@ func certificateTokenValid(s *state.State, r *http.Request, addToken *api.Certif
 			return nil, fmt.Errorf("Failed to cancel operation %q: %w", foundOp.ID, err)
 		}
 
-		expiresAt, ok := foundOp.Metadata["expiresAt"]
-		if ok {
-			expiry, _ := expiresAt.(time.Time)
-
-			// Check if token has expired.
-			if time.Now().After(expiry) {
-				return nil, api.StatusErrorf(http.StatusForbidden, "Token has expired")
-			}
+		err = tokenOperationCheckExpiry(s, foundOp)
+		if err != nil {
+			return nil, err
 		}
 
 		return foundOp, nil
@@ -734,7 +808,7 @@ func certificatesPost(d *Daemon, r *http.Request) response.Response {
 			return response.BadRequest(errors.New("No client certificate provided"))
 		}
 
-		cert = r.TLS.PeerCertificates[len(r.TLS.PeerCertificates)-1]
+		cert = r.TLS.PeerCertificates[0]
 	} else {
 		return response.BadRequest(errors.New("Can't use TLS data on non-TLS link"))
 	}
@@ -1008,8 +1082,9 @@ func certificatePatch(d *Daemon, r *http.Request) response.Response {
 		return response.PreconditionFailed(err)
 	}
 
-	// Apply the changes.
+	// Apply the changes (on a copy, as the JSON decoder reuses existing slices).
 	req := *apiEntry
+	req.Projects = slices.Clone(apiEntry.Projects)
 	err = json.NewDecoder(r.Body).Decode(&req)
 	if err != nil {
 		return response.BadRequest(err)
@@ -1024,6 +1099,35 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 	s := d.State()
 
 	if clientType == clusterRequest.ClientTypeNormal {
+		// The record was loaded before the body was read, which the client controls the timing of.
+		err := s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
+			dbCert, err := dbCluster.GetCertificate(ctx, tx.Tx(), dbInfo.Fingerprint)
+			if err != nil {
+				return err
+			}
+
+			current, err := dbCert.ToAPI(ctx, tx.Tx())
+			if err != nil {
+				return err
+			}
+
+			dbInfo = *current
+			return nil
+		})
+		if err != nil {
+			return response.SmartError(err)
+		}
+
+		// Prevent any type change.
+		if dbInfo.Type != req.Type {
+			return response.BadRequest(errors.New("The certificate type cannot be changed"))
+		}
+
+		// A server certificate's name is tied to its cluster member.
+		if dbInfo.Type == api.CertificateTypeServer && dbInfo.Name != req.Name {
+			return response.BadRequest(errors.New("The name of a server certificate cannot be changed"))
+		}
+
 		reqDBType, err := certificate.FromAPIType(req.Type)
 		if err != nil {
 			return response.BadRequest(err)
@@ -1053,7 +1157,29 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 		certProjects := req.Projects
 		if !userCanEditCertificate {
 			if r.TLS == nil {
-				response.Forbidden(errors.New("Cannot update certificate information"))
+				return response.Forbidden(errors.New("Cannot update certificate information"))
+			}
+
+			// Only the holder of the certificate may update it.
+			certBlock, _ := pem.Decode([]byte(dbInfo.Certificate))
+
+			oldCert, err := x509.ParseCertificate(certBlock.Bytes)
+			if err != nil {
+				// This should not happen
+				return response.InternalError(err)
+			}
+
+			trustedCerts := map[string]x509.Certificate{
+				dbInfo.Name: *oldCert,
+			}
+
+			trusted := false
+			if len(r.TLS.PeerCertificates) > 0 {
+				trusted, _ = localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], trustedCerts, s.Endpoints.NetworkCert(), false)
+			}
+
+			if !trusted {
+				return response.Forbidden(errors.New("Certificate cannot be changed"))
 			}
 
 			// Ensure the user in not trying to change fields other than the certificate.
@@ -1080,28 +1206,9 @@ func doCertificateUpdate(d *Daemon, dbInfo api.Certificate, req api.CertificateP
 			certProjects = dbInfo.Projects
 
 			if req.Certificate != "" && dbInfo.Certificate != req.Certificate {
-				certBlock, _ := pem.Decode([]byte(dbInfo.Certificate))
-
-				oldCert, err := x509.ParseCertificate(certBlock.Bytes)
-				if err != nil {
-					// This should not happen
-					return response.InternalError(err)
-				}
-
-				trustedCerts := map[string]x509.Certificate{
-					dbInfo.Name: *oldCert,
-				}
-
-				trusted := false
-				for _, i := range r.TLS.PeerCertificates {
-					trusted, _ = localUtil.CheckTrustState(*i, trustedCerts, s.Endpoints.NetworkCert(), false)
-
-					if trusted {
-						break
-					}
-				}
-
-				if !trusted {
+				// A certificate trusted through the CA would stay trusted and only lose its restrictions.
+				trustedByCA, _ := localUtil.CheckTrustState(*oldCert, nil, s.Endpoints.NetworkCert(), s.GlobalConfig.TrustCACertificates())
+				if trustedByCA {
 					return response.Forbidden(errors.New("Certificate cannot be changed"))
 				}
 			}
@@ -1210,7 +1317,7 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 		// Non-admins are able to delete only their own certificate.
 		if !userCanEditCertificate {
 			if r.TLS == nil {
-				response.Forbidden(errors.New("Cannot delete certificate"))
+				return response.Forbidden(errors.New("Cannot delete certificate"))
 			}
 
 			certBlock, _ := pem.Decode([]byte(certInfo.Certificate))
@@ -1221,21 +1328,35 @@ func certificateDelete(d *Daemon, r *http.Request) response.Response {
 				return response.InternalError(err)
 			}
 
+			// A certificate trusted through the CA would stay trusted and only lose its restrictions.
+			trustedByCA, _ := localUtil.CheckTrustState(*cert, nil, s.Endpoints.NetworkCert(), s.GlobalConfig.TrustCACertificates())
+			if trustedByCA {
+				return response.Forbidden(errors.New("Certificate cannot be deleted"))
+			}
+
 			trustedCerts := map[string]x509.Certificate{
 				certInfo.Name: *cert,
 			}
 
 			trusted := false
-			for _, i := range r.TLS.PeerCertificates {
-				trusted, _ = localUtil.CheckTrustState(*i, trustedCerts, s.Endpoints.NetworkCert(), false)
-
-				if trusted {
-					break
-				}
+			if len(r.TLS.PeerCertificates) > 0 {
+				trusted, _ = localUtil.CheckTrustState(*r.TLS.PeerCertificates[0], trustedCerts, s.Endpoints.NetworkCert(), false)
 			}
 
 			if !trusted {
 				return response.Forbidden(errors.New("Certificate cannot be deleted"))
+			}
+		}
+
+		// On IncusOS, confirm at least one client certificate is left.
+		if s.OS.IncusOS != nil && certInfo.Type == certificate.TypeClient {
+			certs, err := d.getTrustedCertificates()
+			if err != nil {
+				return response.InternalError(err)
+			}
+
+			if len(certs[certificate.TypeClient]) < 2 {
+				return response.BadRequest(errors.New("Cannot remove last client certificate while running on IncusOS"))
 			}
 		}
 

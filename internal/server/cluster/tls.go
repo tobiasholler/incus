@@ -1,10 +1,13 @@
 package cluster
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -67,24 +70,29 @@ func tlsCheckCert(r *http.Request, networkCert *localtls.CertInfo, serverCert *l
 		return false
 	}
 
-	for _, i := range r.TLS.PeerCertificates {
-		// Trust our own server certificate. This allows Dqlite to start with a connection back to this
-		// member before the database is available. It also allows us to switch the server certificate to
-		// the network certificate during cluster upgrade to per-server certificates, and it be trusted.
-		trustedServerCert, _ := x509.ParseCertificate(serverCert.KeyPair().Certificate[0])
-		trusted, _ := localUtil.CheckTrustState(*i, map[string]x509.Certificate{serverCert.Fingerprint(): *trustedServerCert}, networkCert, false)
-		if trusted {
-			return true
-		}
-
-		// Check the trusted server certificates list provided.
-		trusted, _ = localUtil.CheckTrustState(*i, trustedCerts[certificate.TypeServer], networkCert, false)
-		if trusted {
-			return true
-		}
-
-		logger.Errorf("Invalid client certificate %v (%v) from %v", i.Subject, localtls.CertFingerprint(i), r.RemoteAddr)
+	if len(r.TLS.PeerCertificates) == 0 {
+		return false
 	}
+
+	// Only the first peer certificate is proven by the TLS handshake; ignore the rest of the chain.
+	peerCert := r.TLS.PeerCertificates[0]
+
+	// Trust our own server certificate. This allows Dqlite to start with a connection back to this
+	// member before the database is available. It also allows us to switch the server certificate to
+	// the network certificate during cluster upgrade to per-server certificates, and it be trusted.
+	trustedServerCert, _ := x509.ParseCertificate(serverCert.KeyPair().Certificate[0])
+	trusted, _ := localUtil.CheckTrustState(*peerCert, map[string]x509.Certificate{serverCert.Fingerprint(): *trustedServerCert}, networkCert, false)
+	if trusted {
+		return true
+	}
+
+	// Check the trusted server certificates list provided.
+	trusted, _ = localUtil.CheckTrustState(*peerCert, trustedCerts[certificate.TypeServer], networkCert, false)
+	if trusted {
+		return true
+	}
+
+	logger.Errorf("Invalid client certificate %v (%v) from %v", peerCert.Subject, localtls.CertFingerprint(peerCert), r.RemoteAddr)
 
 	return false
 }
@@ -92,7 +100,15 @@ func tlsCheckCert(r *http.Request, networkCert *localtls.CertInfo, serverCert *l
 // Return an http.Transport configured using the given configuration and a
 // cleanup function to use to close all connections the transport has been
 // used.
-func tlsTransport(config *tls.Config) (*http.Transport, func()) {
+func tlsTransport(networkCert *localtls.CertInfo, serverCert *localtls.CertInfo) (*http.Transport, func(), error) {
+	config, err := tlsClientConfig(networkCert, serverCert)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Set InsecureSkipVerify as we're doing our own certificate validation below.
+	config.InsecureSkipVerify = true
+
 	transport := &http.Transport{
 		TLSClientConfig:       config,
 		DisableKeepAlives:     true,
@@ -102,5 +118,47 @@ func tlsTransport(config *tls.Config) (*http.Transport, func()) {
 		TLSHandshakeTimeout:   time.Second * 5,
 	}
 
-	return transport, transport.CloseIdleConnections
+	transport.DialTLSContext = func(ctx context.Context, network string, addr string) (net.Conn, error) {
+		// Establish the TCP connection.
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("Failed connecting to HTTPS endpoint %q: %w", addr, err)
+		}
+
+		// Get TLS connection.
+		tlsConn := tls.Client(conn, config)
+
+		// Validate the connection
+		err = tlsConn.Handshake()
+		if err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+
+		// Look for an exact match with the certificate provided.
+		// But ignore any other issue (validity, scope, ...).
+		cs := tlsConn.ConnectionState()
+
+		if len(cs.PeerCertificates) < 1 {
+			return nil, errors.New("Couldn't validate peer certificate")
+		}
+
+		certBlock, _ := pem.Decode([]byte(networkCert.PublicKey()))
+		if certBlock == nil {
+			return nil, errors.New("Invalid remote certificate")
+		}
+
+		expectedRemoteCert, err := x509.ParseCertificate(certBlock.Bytes)
+		if err != nil {
+			return nil, err
+		}
+
+		if !cs.PeerCertificates[0].Equal(expectedRemoteCert) {
+			return nil, errors.New("Remote certificate differs from expected")
+		}
+
+		return tlsConn, nil
+	}
+
+	return transport, transport.CloseIdleConnections, nil
 }

@@ -547,6 +547,8 @@ func (r *forwardedResponse) Render(w http.ResponseWriter) error {
 		forwarded.Header.Set(key, r.request.Header.Get(key))
 	}
 
+	forwarded.Header.Set("X-Incus-forwarded-host", r.request.Host)
+
 	httpClient, err := r.client.GetHTTPClient()
 	if err != nil {
 		return err
@@ -620,6 +622,23 @@ type sftpResponse struct {
 	conn net.Conn
 }
 
+var (
+	upgradedConnsMu sync.Mutex
+	upgradedConns   = map[*sftpResponse]net.Conn{}
+)
+
+// CloseUpgradedConnections closes the hijacked connections whose request matches.
+func CloseUpgradedConnections(match func(r *http.Request) bool) {
+	upgradedConnsMu.Lock()
+	defer upgradedConnsMu.Unlock()
+
+	for resp, conn := range upgradedConns {
+		if match(resp.req) {
+			_ = conn.Close()
+		}
+	}
+}
+
 // String returns the response type name.
 func (r *sftpResponse) String() string {
 	return "sftp handler"
@@ -645,6 +664,17 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 	}
 
 	defer func() { _ = remoteConn.Close() }()
+
+	// Keep track of it so a lost trust can end it.
+	upgradedConnsMu.Lock()
+	upgradedConns[r] = remoteConn
+	upgradedConnsMu.Unlock()
+
+	defer func() {
+		upgradedConnsMu.Lock()
+		delete(upgradedConns, r)
+		upgradedConnsMu.Unlock()
+	}()
 
 	remoteTCP, _ := tcp.ExtractConn(remoteConn)
 	if remoteTCP != nil {
@@ -696,4 +726,32 @@ func (r *sftpResponse) Render(w http.ResponseWriter) error {
 	wg.Wait() // Wait for copy go routine to finish.
 
 	return nil
+}
+
+type pipeResponse struct {
+	req    *http.Request
+	reader *io.PipeReader
+}
+
+// PipeResponse returns a new pipe response.
+func PipeResponse(r *http.Request, reader *io.PipeReader) Response {
+	return &pipeResponse{r, reader}
+}
+
+// Code returns the HTTP code.
+func (r *pipeResponse) Code() int {
+	return http.StatusOK
+}
+
+// Render writes the response.
+func (r *pipeResponse) Render(w http.ResponseWriter) error {
+	defer func() { _ = r.reader.Close() }()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, err := io.Copy(w, r.reader)
+	return err
+}
+
+// String returns a quick description of the response.
+func (r *pipeResponse) String() string {
+	return "pipe handler"
 }

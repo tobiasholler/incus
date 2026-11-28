@@ -184,7 +184,7 @@ func (s *execWs) do(op *operations.Operation) error {
 	select {
 	case <-s.waitRequiredConnected.Done():
 		break
-	case <-time.After(time.Second * 5):
+	case <-time.After(time.Second * 10):
 		return errors.New("Timed out waiting for websockets to connect")
 	}
 
@@ -345,6 +345,9 @@ func (s *execWs) do(op *operations.Operation) error {
 			return // No connection, command has ended, being asked to end.
 		}
 
+		// Bound control message size to avoid unbounded reads.
+		conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 		l.Debug("Exec control handler started")
 		defer l.Debug("Exec control handler finished")
 
@@ -469,6 +472,8 @@ func (s *execWs) do(op *operations.Operation) error {
 					// where the control connection isn't used by the client and so we need to
 					// detect when the client disconnects to avoid leaving the command running
 					// in the background.
+					conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 					go func() {
 						_, _, err := conn.ReadMessage()
 
@@ -489,6 +494,8 @@ func (s *execWs) do(op *operations.Operation) error {
 					// Consume data (e.g. websocket pings) from stderr too to
 					// avoid a situation where we hit an inactivity timeout on
 					// stderr during long exec sessions
+					conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 					go func() {
 						_, _, _ = conn.ReadMessage()
 					}()
@@ -601,7 +608,7 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		return operations.ForwardedOperationResponse(projectName, opAPI)
+		return operations.ForwardedOperationResponse(opAPI)
 	}
 
 	inst, err := instance.LoadByProjectAndName(s, projectName, name)
@@ -730,6 +737,12 @@ func instanceExecPost(d *Daemon, r *http.Request) response.Response {
 			err = os.Mkdir(execOutputDir, 0o600)
 			if err != nil && !errors.Is(err, fs.ErrExist) {
 				return err
+			}
+
+			// Reject a symlink which could redirect writes to the host filesystem.
+			execOutputInfo, err := os.Lstat(execOutputDir)
+			if err != nil || !execOutputInfo.IsDir() {
+				return errors.New("Exec output directory isn't a regular directory")
 			}
 
 			// Prepare stdout and stderr recording.

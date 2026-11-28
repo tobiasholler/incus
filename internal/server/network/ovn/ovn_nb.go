@@ -13,8 +13,8 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/go-logr/logr"
-	ovsdbClient "github.com/ovn-org/libovsdb/client"
-	ovsdbModel "github.com/ovn-org/libovsdb/model"
+	ovsdbClient "github.com/ovn-kubernetes/libovsdb/client"
+	ovsdbModel "github.com/ovn-kubernetes/libovsdb/model"
 
 	ovnNB "github.com/lxc/incus/v6/internal/server/network/ovn/schema/ovn-nb"
 )
@@ -103,11 +103,13 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 				}
 
 				// Load the chain.
-				roots := x509.NewCertPool()
-				for _, rawCert := range rawCerts {
-					cert, _ := x509.ParseCertificate(rawCert)
-					if cert != nil {
-						roots.AddCert(cert)
+				intermediates := x509.NewCertPool()
+				if len(rawCerts) > 1 {
+					for _, rawCert := range rawCerts[1:] {
+						cert, _ := x509.ParseCertificate(rawCert)
+						if cert != nil {
+							intermediates.AddCert(cert)
+						}
 					}
 				}
 
@@ -119,7 +121,8 @@ func NewNB(dbAddr string, sslCACert string, sslClientCert string, sslClientKey s
 
 				// Validate.
 				opts := x509.VerifyOptions{
-					Roots: roots,
+					Roots:         clientCAPool,
+					Intermediates: intermediates,
 				}
 
 				_, err := cert.Verify(opts)

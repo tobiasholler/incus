@@ -186,6 +186,7 @@ func (s *consoleWs) connectVGA(r *http.Request, w http.ResponseWriter) error {
 
 			<-readDone
 			l.Debug("Finished mirroring console to websocket")
+			_ = conn.Close()
 			<-writeDone
 		}()
 
@@ -249,6 +250,9 @@ func (s *consoleWs) doConsole() error {
 			conn := s.conns[-1]
 			s.connsLock.Unlock()
 
+			// Bound control message size to avoid unbounded reads.
+			conn.SetReadLimit(ws.ControlMessageMaxSize)
+
 			_, r, err := conn.NextReader()
 			if err != nil {
 				logger.Debugf("Got error getting next reader: %v", err)
@@ -309,6 +313,7 @@ func (s *consoleWs) doConsole() error {
 
 		<-readDone
 		l.Debug("Finished mirroring console to websocket")
+		_ = conn.Close()
 		<-writeDone
 		close(mirrorDoneCh)
 	}()
@@ -321,15 +326,22 @@ func (s *consoleWs) doConsole() error {
 		close(consoleDisconnectCh)
 	}
 
-	// Get the console and control websockets.
-	s.connsLock.Lock()
-	consoleConn := s.conns[0]
-	ctrlConn := s.conns[-1]
-	s.connsLock.Unlock()
-
+	// Once this function ends ensure that any connected websockets are closed.
 	defer func() {
-		_ = consoleConn.Close()
-		_ = ctrlConn.Close()
+		s.connsLock.Lock()
+
+		consoleConn := s.conns[0]
+		ctrlConn := s.conns[-1]
+
+		if consoleConn != nil {
+			_ = consoleConn.Close()
+		}
+
+		if ctrlConn != nil {
+			_ = ctrlConn.Close()
+		}
+
+		s.connsLock.Unlock()
 	}()
 
 	// Write a reset escape sequence to the console to cancel any ongoing reads to the handle
@@ -489,7 +501,7 @@ func instanceConsolePost(d *Daemon, r *http.Request) response.Response {
 			return response.SmartError(err)
 		}
 
-		return operations.ForwardedOperationResponse(projectName, opAPI)
+		return operations.ForwardedOperationResponse(opAPI)
 	}
 
 	if post.Type == "" {
@@ -717,7 +729,12 @@ func instanceConsoleLogGet(d *Daemon, r *http.Request) response.Response {
 
 		var headers map[string]string
 		if consoleLogType == "vga" {
-			screenshotFile, err := os.CreateTemp(v.Path(), "screenshot-*.png")
+			screenShotPath := fmt.Sprintf("/tmp/incus_screenshot_%d", inst.ID())
+
+			// Delete then create the path with O_EXCL to ensure that we are the creator of the path.
+			// Any attempt at racing with us will cause in a (already exists) failure.
+			_ = os.Remove(screenShotPath)
+			screenshotFile, err := os.OpenFile(screenShotPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 			if err != nil {
 				return response.SmartError(fmt.Errorf("Couldn't create screenshot file: %w", err))
 			}

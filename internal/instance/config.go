@@ -3,9 +3,12 @@ package instance
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/flosch/pongo2/v6"
 
 	scriptletLoad "github.com/lxc/incus/v6/internal/server/scriptlet/load"
 	"github.com/lxc/incus/v6/shared/api"
@@ -13,9 +16,59 @@ import (
 	"github.com/lxc/incus/v6/shared/validate"
 )
 
+// IsSnapshotPattern checks that a snapshot name pattern is a valid template.
+func IsSnapshotPattern(value string) error {
+	_, err := pongo2.FromString(value)
+	if err != nil {
+		return fmt.Errorf("Invalid snapshot pattern: %w", err)
+	}
+
+	return nil
+}
+
 // IsUserConfig returns true if the config key is a user configuration.
 func IsUserConfig(key string) bool {
 	return strings.HasPrefix(key, "user.")
+}
+
+// isSyscallList validates a list of syscall names, each with an optional seccomp action other than notify.
+func isSyscallList(value string) error {
+	for line := range strings.SplitSeq(value, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+
+		if !isSyscallName(fields[0]) {
+			return fmt.Errorf("Invalid syscall name %q", fields[0])
+		}
+
+		if len(fields) > 1 && !slices.Contains([]string{"allow", "errno", "kill", "trap", "log"}, fields[1]) {
+			return fmt.Errorf("Invalid syscall action %q", fields[1])
+		}
+	}
+
+	return nil
+}
+
+// isSyscallName checks that a string is made of the characters found in a syscall name.
+func isSyscallName(name string) bool {
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// isNvidiaConfigValue rejects line breaks that would allow injecting arbitrary directives into the generated LXC configuration.
+func isNvidiaConfigValue(value string) error {
+	if strings.ContainsAny(value, "\r\n") {
+		return errors.New("NVIDIA configuration values cannot contain line breaks")
+	}
+
+	return nil
 }
 
 // ConfigVolatilePrefix indicates the prefix used for volatile config keys.
@@ -38,12 +91,12 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 	"boot.autorestart": validate.Optional(validate.IsBool),
 
 	// gendoc:generate(entity=instance, group=boot, key=boot.autostart)
-	// If set to `false`, restore the last state.
+	// If unset or set to `last-state`, restores the last state.
 	// ---
 	//  type: bool
 	//  liveupdate: no
 	//  shortdesc: Whether to always start the instance when the daemon starts
-	"boot.autostart": validate.Optional(validate.IsBool),
+	"boot.autostart": validate.Optional(validate.Or(validate.IsBool, validate.IsOneOf("last-state"))),
 
 	// gendoc:generate(entity=instance, group=boot, key=boot.autostart.delay)
 	// The number of seconds to wait after the instance started before starting the next one.
@@ -56,9 +109,10 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 
 	// gendoc:generate(entity=instance, group=boot, key=boot.autostart.priority)
 	// The instance with the highest value is started first.
+	// Instances without a priority set will be started (with some parallelism) ahead of
+	// instances with a priority set.
 	// ---
 	//  type: integer
-	//  defaultdesc: 0
 	//  liveupdate: no
 	//  shortdesc: What order to start the instances in
 	"boot.autostart.priority": validate.Optional(validate.IsInt64),
@@ -250,6 +304,18 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 		return nil
 	},
 
+	// gendoc:generate(entity=instance, group=resource-limits, key=limits.memory.oom_priority)
+	// Specify an integer between -1000 and 1000.
+	// A negative value makes the instance less likely to be killed by the Out Of Memory killer,
+	// while a positive value makes it more likely to be killed.
+	// The default value of 0 means no adjustment to the Out Of Memory score.
+	// ---
+	//	type: integer
+	//	defaultdesc: `0`
+	//	liveupdate: yes
+	//	shortdesc: Out Of Memory killer priority adjustment for the instance
+	"limits.memory.oom_priority": validate.Optional(validate.IsOOMPriority),
+
 	// gendoc:generate(entity=instance, group=migration, key=migration.stateful)
 	// Enabling this option prevents the use of some features that are incompatible with it.
 	// ---
@@ -327,7 +393,7 @@ var InstanceConfigKeysAny = map[string]func(value string) error{
 	//  defaultdesc: `snap%d`
 	//  liveupdate: no
 	//  shortdesc: Template for the snapshot name
-	"snapshots.pattern": validate.IsAny,
+	"snapshots.pattern": IsSnapshotPattern,
 
 	// gendoc:generate(entity=instance, group=snapshots, key=snapshots.expiry)
 	// Specify an expression like `1M 2H 3d 4w 5m 6y`.
@@ -644,7 +710,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: What driver capabilities the instance needs
-	"nvidia.driver.capabilities": validate.IsAny,
+	"nvidia.driver.capabilities": isNvidiaConfigValue,
 
 	// gendoc:generate(entity=instance, group=nvidia, key=nvidia.require.cuda)
 	// The specified version expression is used to set `libnvidia-container NVIDIA_REQUIRE_CUDA`.
@@ -653,7 +719,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: Required CUDA version
-	"nvidia.require.cuda": validate.IsAny,
+	"nvidia.require.cuda": isNvidiaConfigValue,
 
 	// gendoc:generate(entity=instance, group=nvidia, key=nvidia.require.driver)
 	// The specified version expression is used to set `libnvidia-container NVIDIA_REQUIRE_DRIVER`.
@@ -662,7 +728,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: Required driver version
-	"nvidia.require.driver": validate.IsAny,
+	"nvidia.require.driver": isNvidiaConfigValue,
 
 	// Caller is responsible for full validation of any raw.* value.
 
@@ -683,6 +749,59 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  condition: container
 	//  shortdesc: Raw Seccomp configuration
 	"raw.seccomp": validate.IsAny,
+
+	// gendoc:generate(entity=instance, group=security, key=security.bpffs.delegate_cmds)
+	// See {ref}`bpf-tokens` for more information.
+	//
+	// ---
+	//  type: string
+	//  liveupdate: no
+	//  condition: unprivileged container
+	//  shortdesc: What BPF command types to delegate
+	"security.bpffs.delegate_cmds": validate.Optional(validate.IsListOf(validate.IsAny)),
+
+	// gendoc:generate(entity=instance, group=security, key=security.bpffs.delegate_maps)
+	// See {ref}`bpf-tokens` for more information.
+	//
+	// ---
+	//  type: string
+	//  liveupdate: no
+	//  condition: unprivileged container
+	//  shortdesc: What BPF map types to delegate
+	"security.bpffs.delegate_maps": validate.Optional(validate.IsListOf(validate.IsAny)),
+
+	// gendoc:generate(entity=instance, group=security, key=security.bpffs.delegate_progs)
+	// See {ref}`bpf-tokens` for more information.
+	//
+	// ---
+	//  type: string
+	//  liveupdate: no
+	//  condition: unprivileged container
+	//  shortdesc: What BPF program types to delegate
+	"security.bpffs.delegate_progs": validate.Optional(validate.IsListOf(validate.IsAny)),
+
+	// gendoc:generate(entity=instance, group=security, key=security.bpffs.delegate_attachs)
+	// See {ref}`bpf-tokens` for more information.
+	//
+	// ---
+	//  type: string
+	//  liveupdate: no
+	//  condition: unprivileged container
+	//  shortdesc: What BPF attach types to delegate
+	"security.bpffs.delegate_attachs": validate.Optional(validate.IsListOf(validate.IsAny)),
+
+	// gendoc:generate(entity=instance, group=security, key=security.bpffs.path)
+	// The specified path must exist in the container.
+	// The BPF file system is only mounted if any of the `security.bpffs.delegate_*` options are set.
+	// See {ref}`bpf-tokens` for more information.
+	//
+	// ---
+	//  type: string
+	//  defaultdesc: `/sys/fs/bpf`
+	//  liveupdate: no
+	//  condition: unprivileged container
+	//  shortdesc: The path to mount the BPF file system at
+	"security.bpffs.path": validate.Optional(validate.IsAbsFilePath),
 
 	// gendoc:generate(entity=instance, group=security, key=security.guestapi.images)
 	//
@@ -760,12 +879,12 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to allow
-	"security.syscalls.allow": validate.IsAny,
+	"security.syscalls.allow": isSyscallList,
 
 	// Legacy configuration keys (old names).
 	"security.syscalls.blacklist_default": validate.Optional(validate.IsBool),
 	"security.syscalls.blacklist_compat":  validate.Optional(validate.IsBool),
-	"security.syscalls.blacklist":         validate.IsAny,
+	"security.syscalls.blacklist":         isSyscallList,
 
 	// gendoc:generate(entity=instance, group=security, key=security.syscalls.deny_default)
 	//
@@ -796,7 +915,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  liveupdate: no
 	//  condition: container
 	//  shortdesc: List of syscalls to deny
-	"security.syscalls.deny": validate.IsAny,
+	"security.syscalls.deny": isSyscallList,
 
 	// gendoc:generate(entity=instance, group=security, key=security.syscalls.intercept.bpf)
 	//
@@ -896,7 +1015,7 @@ var InstanceConfigKeysContainer = map[string]func(value string) error{
 	//  shortdesc: Whether to handle the `sysinfo` system call
 	"security.syscalls.intercept.sysinfo": validate.Optional(validate.IsBool),
 
-	"security.syscalls.whitelist": validate.IsAny,
+	"security.syscalls.whitelist": isSyscallList,
 
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.last_state.idmap)
 	//
@@ -1112,6 +1231,20 @@ var InstanceConfigKeysVM = map[string]func(value string) error{
 	//  shortdesc: QEMU VM definition name (used for migration between versions)
 	"volatile.vm.definition": validate.Optional(validate.IsAny),
 
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.vm.hotplug.memory)
+	//
+	// ---
+	//  type: string
+	//  shortdesc: Memory setup of the VM as needed for state restoration
+	"volatile.vm.hotplug.memory": validate.Optional(validate.IsAny),
+
+	// gendoc:generate(entity=instance, group=volatile, key=volatile.vm.needs_reset)
+	//
+	// ---
+	//  type: bool
+	//  shortdesc: Indicates that the VM needs a full reset on next reboot
+	"volatile.vm.needs_reset": validate.Optional(validate.IsBool),
+
 	// gendoc:generate(entity=instance, group=volatile, key=volatile.vm.rtc_adjustment)
 	// Real Time Clock adjustment time to allow virtual machines to run on a different base than the host.
 	// ---
@@ -1194,7 +1327,7 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		//  type: string
 		//  shortdesc: Network device MAC address
 		if strings.HasSuffix(key, ".hwaddr") {
-			return validate.IsAny, nil
+			return validate.Optional(validate.IsHardwareAddress), nil
 		}
 
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.io.bus)
@@ -1248,7 +1381,7 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		//  type: string
 		//  shortdesc: Network device original MAC
 		if strings.HasSuffix(key, ".last_state.hwaddr") {
-			return validate.IsAny, nil
+			return validate.Optional(validate.IsHardwareAddress), nil
 		}
 
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.ip_addresses)
@@ -1258,6 +1391,15 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		//  shortdesc: Last used IP addresses
 		if strings.HasSuffix(key, ".last_state.ip_addresses") {
 			return validate.IsListOf(validate.IsNetworkAddress), nil
+		}
+
+		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.kind)
+		// The kind of physical device that was moved into an instance.
+		// ---
+		//  type: string
+		//  shortdesc: Network device original kind
+		if strings.HasSuffix(key, ".last_state.kind") {
+			return validate.IsAny, nil
 		}
 
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.mtu)
@@ -1329,7 +1471,7 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		//  type: string
 		//  shortdesc: SR-IOV virtual function original MAC
 		if strings.HasSuffix(key, ".last_state.vf.hwaddr") {
-			return validate.IsAny, nil
+			return validate.Optional(validate.IsHardwareAddress), nil
 		}
 
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.vf.id)
@@ -1359,6 +1501,15 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 			return validate.IsAny, nil
 		}
 
+		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.vf.trusted)
+		// The original trusted setting used when moving a VF into an instance.
+		// ---
+		//  type: string
+		//  shortdesc: SR-IOV virtual function original trusted setting
+		if strings.HasSuffix(key, ".last_state.vf.trusted") {
+			return validate.IsAny, nil
+		}
+
 		// gendoc:generate(entity=instance, group=volatile, key=volatile.<name>.last_state.vf.vlan)
 		// The original VLAN used when moving a VF into an instance.
 		// ---
@@ -1376,7 +1527,13 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 	//  liveupdate: yes
 	//  shortdesc: Free-form environment key/value
 	if strings.HasPrefix(key, "environment.") {
-		return validate.IsAny, nil
+		return func(val string) error {
+			if strings.Contains(val, "\n") {
+				return errors.New("Environment variables cannot contain line breaks")
+			}
+
+			return nil
+		}, nil
 	}
 
 	// gendoc:generate(entity=instance, group=miscellaneous, key=user.*)
@@ -1534,12 +1691,36 @@ func ConfigKeyChecker(key string, instanceType api.InstanceType) (func(value str
 		return validate.IsAny, nil
 	}
 
+	// gendoc:generate(entity=instance, group=miscellaneous, key=systemd.credential.*)
+	// Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines.
+	// ---
+	//  type: string
+	//  liveupdate: yes
+	//  shortdesc: Systemd credential key/value
+	if strings.HasPrefix(key, "systemd.credential.") {
+		return validate.IsAny, nil
+	}
+
+	// gendoc:generate(entity=instance, group=miscellaneous, key=systemd.credential-binary.*)
+	// Systemd credential key/value pair passed as a read-only bind mount in containers and as `SMBIOS Type 11` data in virtual machines. The value is Base64 encoded.
+	// ---
+	//  type: string
+	//  liveupdate: yes
+	//  shortdesc: Systemd credential key/value, where value is Base64 encoded
+	if strings.HasPrefix(key, "systemd.credential-binary.") {
+		return validate.IsBase64, nil
+	}
+
 	return nil, fmt.Errorf("Unknown configuration key: %s", key)
 }
 
 // InstanceIncludeWhenCopying is used to decide whether to include a config item or not when copying an instance.
 // The remoteCopy argument indicates if the copy is remote (i.e between servers) as this affects the keys kept.
 func InstanceIncludeWhenCopying(configKey string, remoteCopy bool) bool {
+	if configKey == "volatile.apply_nvram" {
+		return true // Include volatile.apply_nvram to also reset the NVRAM in copied instances.
+	}
+
 	if configKey == "volatile.base_image" {
 		return true // Include volatile.base_image always as it can help optimize copies.
 	}

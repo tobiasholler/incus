@@ -22,7 +22,7 @@ import (
 
 var (
 	eventTypes           = []string{api.EventTypeLogging, api.EventTypeOperation, api.EventTypeLifecycle, api.EventTypeNetworkACL}
-	privilegedEventTypes = []string{api.EventTypeLogging}
+	privilegedEventTypes = []string{api.EventTypeLogging, api.EventTypeNetworkACL}
 )
 
 var eventsCmd = APIEndpoint{
@@ -102,8 +102,12 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 		}
 	}
 
-	if slices.Contains(types, api.EventTypeLogging) && !canViewPrivilegedEvents {
-		return api.StatusErrorf(http.StatusForbidden, "Forbidden")
+	if !canViewPrivilegedEvents {
+		for _, entry := range types {
+			if slices.Contains(privilegedEventTypes, entry) {
+				return api.StatusErrorf(http.StatusForbidden, "Forbidden")
+			}
+		}
 	}
 
 	l := logger.AddContext(logger.Ctx{"remote": r.RemoteAddr})
@@ -159,11 +163,13 @@ func eventsSocket(s *state.State, r *http.Request, w http.ResponseWriter) error 
 	defer func() { _ = conn.Close() }() // Ensure listener below ends when this function ends.
 
 	listenerConnection := events.NewWebsocketListenerConnection(conn)
-	listener, err := s.Events.AddListener(projectName, allProjects, projectPermissionFunc, listenerConnection, types, excludeSources, recvFunc, excludeLocations)
+	listener, err := s.Events.AddListener(projectName, allProjects, canViewPrivilegedEvents, projectPermissionFunc, listenerConnection, types, excludeSources, recvFunc, excludeLocations)
 	if err != nil {
 		l.Warn("Failed to add event listener", logger.Ctx{"err": err})
 		return nil
 	}
+
+	listener.SetRequestor(requestIdentity(r))
 
 	listener.Wait(r.Context())
 

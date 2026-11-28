@@ -125,6 +125,16 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	var do func(*operations.Operation) error
 	var opType operationtype.Type
 	if configRaw.Restore == "" {
+		curProfiles := make([]string, 0, len(inst.Profiles()))
+		for _, profile := range inst.Profiles() {
+			curProfiles = append(curProfiles, profile.Name)
+		}
+
+		err = checkAttachedAccess(s, r, projectName, configRaw.Profiles, curProfiles, configRaw.Devices, inst.LocalDevices().CloneNative())
+		if err != nil {
+			return response.SmartError(err)
+		}
+
 		// Check project limits.
 		apiProfiles := make([]api.Profile, 0, len(configRaw.Profiles))
 		err = s.DB.Cluster.Transaction(r.Context(), func(ctx context.Context, tx *db.ClusterTx) error {
@@ -184,10 +194,14 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 		opType = operationtype.InstanceUpdate
 	} else {
 		// Snapshot Restore
+		if configRaw.DiskOnly && configRaw.Stateful {
+			return response.BadRequest(errors.New("Cannot use option disk_only and stateful together on snapshot restore"))
+		}
+
 		do = func(op *operations.Operation) error {
 			defer unlock()
 
-			return instanceSnapRestore(s, projectName, name, configRaw.Restore, configRaw.Stateful, op)
+			return instanceSnapRestore(s, projectName, name, configRaw.Restore, configRaw.Stateful, configRaw.DiskOnly, op)
 		}
 
 		opType = operationtype.SnapshotRestore
@@ -205,10 +219,16 @@ func instancePut(d *Daemon, r *http.Request) response.Response {
 	return operations.OperationResponse(op)
 }
 
-func instanceSnapRestore(s *state.State, projectName string, name string, snap string, stateful bool, op *operations.Operation) error {
+func instanceSnapRestore(s *state.State, projectName string, name string, snap string, stateful bool, diskOnly bool, op *operations.Operation) error {
 	// normalize snapshot name
 	if !internalInstance.IsSnapshot(snap) {
 		snap = name + internalInstance.SnapshotDelimiter + snap
+	}
+
+	// Only the instance's own snapshots can be restored.
+	parentName, _, _ := api.GetParentAndSnapshotName(snap)
+	if parentName != name {
+		return fmt.Errorf("Snapshot %q doesn't belong to instance %q", snap, name)
 	}
 
 	inst, err := instance.LoadByProjectAndName(s, projectName, name)
@@ -227,12 +247,30 @@ func instanceSnapRestore(s *state.State, projectName string, name string, snap s
 			return err
 		}
 	}
+
 	source.SetOperation(op)
+
+	// Ensure restoring the snapshot's config doesn't violate project restrictions.
+	profiles := make([]string, 0, len(source.Profiles()))
+	for _, profile := range source.Profiles() {
+		profiles = append(profiles, profile.Name)
+	}
+
+	err = s.DB.Cluster.Transaction(context.TODO(), func(ctx context.Context, tx *db.ClusterTx) error {
+		return projecthelpers.AllowInstanceUpdate(tx, projectName, name, api.InstancePut{
+			Config:   source.LocalConfig(),
+			Devices:  source.LocalDevices().CloneNative(),
+			Profiles: profiles,
+		}, inst.LocalConfig())
+	})
+	if err != nil {
+		return err
+	}
 
 	// Generate a new `volatile.uuid.generation` to differentiate this instance restored from a snapshot from the original instance.
 	source.LocalConfig()["volatile.uuid.generation"] = uuid.New().String()
 
-	err = inst.Restore(source, stateful)
+	err = inst.Restore(source, stateful, diskOnly)
 	if err != nil {
 		return err
 	}

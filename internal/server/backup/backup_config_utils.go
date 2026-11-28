@@ -3,6 +3,7 @@ package backup
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -156,15 +157,19 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 	// Change the pool in the backup.yaml.
 	backup.Pool = pool
 
-	if updateRootDevicePool(backup.Container.Devices, pool.Name) {
+	if backup.Container != nil && updateRootDevicePool(backup.Container.Devices, pool.Name) {
 		rootDiskDeviceFound = true
 	}
 
-	if updateRootDevicePool(backup.Container.ExpandedDevices, pool.Name) {
+	if backup.Container != nil && updateRootDevicePool(backup.Container.ExpandedDevices, pool.Name) {
 		rootDiskDeviceFound = true
 	}
 
 	for _, snapshot := range backup.Snapshots {
+		if snapshot == nil {
+			return errors.New("Bad snapshot definition found in index")
+		}
+
 		updateRootDevicePool(snapshot.Devices, pool.Name)
 		updateRootDevicePool(snapshot.ExpandedDevices, pool.Name)
 	}
@@ -173,9 +178,13 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 		return errors.New("No root device could be found")
 	}
 
-	// Write updated backup.yaml file.
+	// Delete then recreate with O_EXCL so we never write through a planted hard link or symlink.
+	err = os.Remove(backupFilePath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 
-	file, err := os.Create(backupFilePath)
+	file, err := os.OpenFile(backupFilePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o400)
 	if err != nil {
 		return err
 	}
@@ -188,6 +197,11 @@ func UpdateInstanceConfig(c *db.Cluster, b Info, mountPath string) error {
 	}
 
 	_, err = file.Write(data)
+	if err != nil {
+		return err
+	}
+
+	err = file.Sync()
 	if err != nil {
 		return err
 	}
