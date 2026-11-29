@@ -1447,6 +1447,27 @@ var (
 	idmappedStorageMapLock   sync.Mutex
 )
 
+// UsesBtrfsSimpleQuota returns whether any disk of the container is on a btrfs pool using simple quotas.
+func (d *lxc) UsesBtrfsSimpleQuota() bool {
+	for _, dev := range d.expandedDevices {
+		if dev["type"] != "disk" || dev["pool"] == "" {
+			continue
+		}
+
+		pool, err := storagePools.LoadByName(d.state, dev["pool"])
+		if err != nil {
+			d.logger.Warn("Failed to load storage pool", logger.Ctx{"pool": dev["pool"], "err": err})
+			continue
+		}
+
+		if pool.Driver().Info().Name == "btrfs" && pool.Driver().Config()["btrfs.quota_mode"] == "simple" {
+			return true
+		}
+	}
+
+	return false
+}
+
 // IdmappedStorage determines if the container can use idmapped mounts.
 func (d *lxc) IdmappedStorage(fspath string, fstype string) idmap.StorageType {
 	var mode idmap.StorageType = idmap.StorageTypeNone

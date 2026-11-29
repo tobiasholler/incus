@@ -219,6 +219,7 @@ type Container interface {
 	NextIdmap() (*idmap.Set, error)
 	ConsoleLog(opts liblxc.ConsoleLogOptions) (string, error)
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	UsesBtrfsSimpleQuota() bool
 	DevptsFd() (*os.File, error)
 	IdmappedStorage(path string, fstype string) idmap.StorageType
 }
