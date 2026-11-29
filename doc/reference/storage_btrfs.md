@@ -34,7 +34,28 @@ Note, however, that the nested Incus setup does not inherit the Btrfs quotas fro
 Btrfs supports storage quotas via qgroups.
 Btrfs qgroups are hierarchical, but new subvolumes will not automatically be added to the qgroups of their parent subvolumes.
 This means that users can trivially escape any quotas that are set.
-Therefore, if strict quotas are needed, you should consider using a different storage driver (for example, ZFS with `refquota` or LVM with Btrfs on top).
+Therefore, if strict quotas are needed, you should consider using a different storage driver (for example, ZFS with `refquota` or LVM with Btrfs on top),
+or use simple quotas as described below.
+
+(storage-btrfs-simple-quotas)=
+#### Simple quotas
+
+When creating a pool with `btrfs.quota_mode=simple`, Incus uses Btrfs simple quotas instead of qgroups.
+Each volume quota is then set on a parent qgroup, and Incus intercepts the creation of subvolumes and snapshots in unprivileged containers to add them to the parent qgroup of the volume they are created in.
+This way, nested subvolumes count towards the quota of their volume.
+
+Simple quotas charge data to the subvolume that wrote it, for as long as the data exists. This changes what counts towards a quota:
+
+- Data shared with the image an instance was created from, or with the source of a copy, doesn't count towards the quota of the new volume.
+- After restoring a snapshot, data that is shared with the snapshot keeps counting towards the quota.
+- Data owned by deleted subvolumes, for example an image that was replaced by a newer version, keeps using space in the pool until no volume references it anymore, without counting towards any quota.
+
+Using simple quotas requires Linux 6.7 and `btrfs-progs` 6.7 or later.
+The resulting file system can't be mounted on older kernels.
+The option can only be set when creating the pool. For pools on an existing Btrfs file system, simple quotas must already be enabled on it (`btrfs quota enable --simple`),
+and all pools on such a file system must use `btrfs.quota_mode=simple`.
+
+Unprivileged containers using a pool with simple quotas can't use `raw.seccomp`, and disks from such a pool can only be added to an unprivileged container while it's stopped.
 
 When using quotas, you must take into account that Btrfs extents are immutable.
 When blocks are written, they end up in new extents.
