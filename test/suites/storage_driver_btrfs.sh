@@ -190,6 +190,37 @@ test_storage_driver_btrfs() {
         btrfs inspect-internal dump-super "$(findmnt -n -o SOURCE "${INCUS_DIR}/storage-pools/incustest-$(basename "${INCUS_DIR}")-btrfs-createopts")" | grep -qE "^nodesize[[:space:]]+8192"
         incus storage delete "incustest-$(basename "${INCUS_DIR}")-btrfs-createopts"
 
+        # Simple quotas count subvolumes created inside containers towards the volume quota.
+        if [ -e /sys/fs/btrfs/features/simple_quota ]; then
+            (
+                cd syscall/btrfs_subvol || return
+                # Use -buildvcs=false here to prevent git complaining about untrusted directory when tests are run as root.
+                go build -v -buildvcs=false ./...
+            )
+
+            sqPool="incustest-$(basename "${INCUS_DIR}")-sq"
+            incus storage create "${sqPool}" btrfs btrfs.quota_mode=simple
+            ! incus storage set "${sqPool}" btrfs.quota_mode=qgroup || false
+
+            incus launch testimage c-sq -s "${sqPool}" -d root,size=50MiB
+            incus file push syscall/btrfs_subvol/btrfs_subvol c-sq/root/btrfs_subvol
+            incus exec c-sq -- /root/btrfs_subvol /root nested
+            btrfs qgroup show -p "${INCUS_DIR}/storage-pools/${sqPool}" | grep "rootfs/root/nested" | grep -q " 1/"
+            ! incus exec c-sq -- dd if=/dev/zero of=/root/nested/file bs=1048576 count=100 || false
+
+            # Joining another qgroup is refused.
+            ! incus exec c-sq -- /root/btrfs_subvol /root other 281474976710912 || false
+
+            # Without the interception in place, the container doesn't start.
+            incus stop -f c-sq
+            incus config set c-sq raw.seccomp="kexec_load errno 38"
+            ! incus start c-sq || false
+            incus config unset c-sq raw.seccomp
+
+            incus delete -f c-sq
+            incus storage delete "${sqPool}"
+        fi
+
         # Test creating storage pool from exiting btrfs subvolume
         truncate -s 200M testpool.img
         mkfs.btrfs -f testpool.img
