@@ -7302,6 +7302,15 @@
 						}
 					},
 					{
+						"btrfs.quota_mode": {
+							"default": "`qgroup`",
+							"longdesc": "",
+							"scope": "global",
+							"shortdesc": "Quota accounting mode (`qgroup` or `simple`), can only be set when creating the pool",
+							"type": "string"
+						}
+					},
+					{
 						"size": {
 							"default": "auto (20% of free disk space, \u003e= 5 GiB and \u003c= 30 GiB)",
 							"longdesc": "",

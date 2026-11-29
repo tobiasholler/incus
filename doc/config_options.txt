@@ -6558,6 +6558,14 @@ Note that the claim must be contained in the access token or, for opaque access 
 
 ```
 
+```{config:option} btrfs.quota_mode storage_btrfs-common
+:default: "`qgroup`"
+:scope: "global"
+:shortdesc: "Quota accounting mode (`qgroup` or `simple`), can only be set when creating the pool"
+:type: "string"
+
+```
+
 ```{config:option} size storage_btrfs-common
 :default: "auto (20% of free disk space, >= 5 GiB and <= 30 GiB)"
 :scope: "local"
