@@ -3673,3 +3673,8 @@ The backup source is described by `source.backup`, with `type` set to `url` and 
 This is exposed as `incus storage volume import-url`.
 
 This also adds the `restricted.backups.servers` project option, the list of servers a restricted project may import backups from.
+
+## `storage_btrfs_simple_quota`
+
+Adds the `btrfs.quota_mode` storage pool option. Setting it to `simple` creates the pool with Btrfs simple quotas,
+places each volume quota on a parent qgroup and intercepts subvolume creation in containers so that nested subvolumes count towards it.
