@@ -31,6 +31,7 @@ import (
 	"github.com/lxc/incus/v7/internal/server/instance/instancetype"
 	"github.com/lxc/incus/v7/internal/server/project"
 	"github.com/lxc/incus/v7/internal/server/response"
+	"github.com/lxc/incus/v7/internal/server/seccomp"
 	storagePools "github.com/lxc/incus/v7/internal/server/storage"
 	storageDrivers "github.com/lxc/incus/v7/internal/server/storage/drivers"
 	"github.com/lxc/incus/v7/internal/server/warnings"
@@ -1226,6 +1227,13 @@ func (d *disk) Start() (*deviceConfig.RunConfig, error) {
 func (d *disk) startContainer() (*deviceConfig.RunConfig, error) {
 	runConf := deviceConfig.RunConfig{}
 	isReadOnly := util.IsTrue(d.config["readonly"])
+
+	// Subvolume interception for simple quota pools is set up when the container starts.
+	if d.inst.IsRunning() && !d.inst.IsPrivileged() && d.pool != nil && d.pool.Driver().Info().Name == "btrfs" && d.pool.Driver().Config()["btrfs.quota_mode"] == "simple" {
+		if !seccomp.ProfileInterceptsBtrfsSubvol(d.inst.Project().Name, d.inst.Name()) {
+			return nil, errors.New("Disks on btrfs pools using simple quotas require a container restart to be added")
+		}
+	}
 
 	// Apply cgroups only after all the mounts have been processed.
 	runConf.PostHooks = append(runConf.PostHooks, func() error {
