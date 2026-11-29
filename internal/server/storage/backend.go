@@ -292,6 +292,12 @@ func (b *backend) Update(clientType request.ClientType, newDesc string, newConfi
 		return errors.New("Pool source cannot be changed when not in pending state")
 	}
 
+	// The quota mode is a property of the filesystem, set when creating the pool.
+	_, quotaModeChanged := changedConfig["btrfs.quota_mode"]
+	if quotaModeChanged && b.LocalStatus() != api.StoragePoolStatusPending {
+		return errors.New(`Pool "btrfs.quota_mode" cannot be changed when not in pending state`)
+	}
+
 	// Prevent shrinking the storage pool.
 	newSize, sizeChanged := changedConfig["size"]
 	if sizeChanged && newSize != "" && newSize != drivers.MaxValue {
