@@ -5,7 +5,9 @@ package main
 #define _GNU_SOURCE 1
 #endif
 #include <fcntl.h>
+#include <grp.h>
 #include <libgen.h>
+#include <linux/btrfs.h>
 #include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -13,6 +15,7 @@ package main
 #include <string.h>
 #include <sys/capability.h>
 #include <sys/fsuid.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -572,6 +575,95 @@ static void sched_setscheduler_emulate(void)
 		_exit(EXIT_FAILURE);
 }
 
+// Expects command line to be in the form:
+// <PID> <PidFd> <nsuid> <nsgid> <nsfsuid> <nsfsgid> <snapshot> <rdonly> <qgroupid> <name>
+// The target directory is passed as fd 4 and the snapshot source as fd 5.
+static void btrfs_subvol_emulate(void)
+{
+	__do_close int pidfd = -EBADF, ns_fd = -EBADF;
+	pid_t pid;
+	uid_t nsuid, nsfsuid;
+	gid_t nsgid, nsfsgid;
+	bool snapshot, rdonly;
+	__u64 qgroupid;
+	char *name;
+	cap_t caps;
+	struct btrfs_ioctl_vol_args_v2 args = {};
+	__u64 inherit_buf[(sizeof(struct btrfs_qgroup_inherit) / sizeof(__u64)) + 1] = {};
+	struct btrfs_qgroup_inherit *inherit = (struct btrfs_qgroup_inherit *)inherit_buf;
+	int ret;
+
+	pid = atoi(advance_arg(true));
+	pidfd = atoi(advance_arg(true));
+	ns_fd = pidfd_nsfd(pidfd, pid);
+	if (ns_fd < 0) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	nsuid = atoi(advance_arg(true));
+	nsgid = atoi(advance_arg(true));
+	nsfsuid = atoi(advance_arg(true));
+	nsfsgid = atoi(advance_arg(true));
+	snapshot = strcmp(advance_arg(true), "true") == 0;
+	rdonly = strcmp(advance_arg(true), "true") == 0;
+	qgroupid = strtoull(advance_arg(true), NULL, 10);
+	name = advance_arg(true);
+
+	if (strlen(name) >= sizeof(args.name)) {
+		fprintf(stderr, "%d", ENAMETOOLONG);
+		_exit(EXIT_FAILURE);
+	}
+
+	caps = cap_get_pid(pid);
+	if (!caps) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	// Run with the caller's credentials and capabilities inside its user namespace.
+	if (setgroups(0, NULL) || prctl(PR_SET_KEEPCAPS, 1) || !change_namespaces(pidfd, ns_fd, CLONE_NEWUSER)) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	if (setegid(nsgid) || seteuid(nsuid)) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	setfsgid(nsfsgid);
+	setfsuid(nsfsuid);
+	if (setfsgid(-1) != nsfsgid || setfsuid(-1) != nsfsuid || cap_set_proc(caps)) {
+		fprintf(stderr, "%d", ENOANO);
+		_exit(EXIT_FAILURE);
+	}
+
+	strcpy(args.name, name);
+	if (rdonly)
+		args.flags |= BTRFS_SUBVOL_RDONLY;
+
+	if (qgroupid) {
+		inherit->num_qgroups = 1;
+		inherit->qgroups[0] = qgroupid;
+		args.flags |= BTRFS_SUBVOL_QGROUP_INHERIT;
+		args.size = sizeof(inherit_buf);
+		args.qgroup_inherit = inherit;
+	}
+
+	if (snapshot) {
+		args.fd = 5;
+		ret = ioctl(4, BTRFS_IOC_SNAP_CREATE_V2, &args);
+	} else {
+		ret = ioctl(4, BTRFS_IOC_SUBVOL_CREATE_V2, &args);
+	}
+
+	if (ret) {
+		fprintf(stderr, "%d", errno);
+		_exit(EXIT_FAILURE);
+	}
+}
+
 void forksyscall(void)
 {
 	char *syscall = NULL;
@@ -595,6 +687,8 @@ void forksyscall(void)
 		setxattr_emulate();
 	else if (strcmp(syscall, "mount") == 0)
 		mount_emulate();
+	else if (strcmp(syscall, "btrfs_subvol") == 0)
+		btrfs_subvol_emulate();
 	else
 		_exit(EXIT_FAILURE);
 
