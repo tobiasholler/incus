@@ -99,6 +99,7 @@ struct incus_seccomp_data_arch {
 	int nr_bpf;
 	int nr_sched_setscheduler;
 	int nr_sysinfo;
+	int nr_ioctl;
 };
 
 #define INCUS_SECCOMP_NOTIFY_MKNOD    0
@@ -108,69 +109,70 @@ struct incus_seccomp_data_arch {
 #define INCUS_SECCOMP_NOTIFY_BPF 4
 #define INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER 5
 #define INCUS_SECCOMP_NOTIFY_SYSINFO 6
+#define INCUS_SECCOMP_NOTIFY_IOCTL 7
 
 // ordered by likelihood of usage...
 static const struct incus_seccomp_data_arch seccomp_notify_syscall_table[] = {
-	{ -1, INCUS_SECCOMP_NOTIFY_MKNOD, INCUS_SECCOMP_NOTIFY_MKNODAT, INCUS_SECCOMP_NOTIFY_SETXATTR, INCUS_SECCOMP_NOTIFY_MOUNT, INCUS_SECCOMP_NOTIFY_BPF, INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER, INCUS_SECCOMP_NOTIFY_SYSINFO},
+	{ -1, INCUS_SECCOMP_NOTIFY_MKNOD, INCUS_SECCOMP_NOTIFY_MKNODAT, INCUS_SECCOMP_NOTIFY_SETXATTR, INCUS_SECCOMP_NOTIFY_MOUNT, INCUS_SECCOMP_NOTIFY_BPF, INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER, INCUS_SECCOMP_NOTIFY_SYSINFO, INCUS_SECCOMP_NOTIFY_IOCTL },
 #ifdef AUDIT_ARCH_X86_64
-	{ AUDIT_ARCH_X86_64,      133, 259, 188, 165, 321, 144, 99 },
+	{ AUDIT_ARCH_X86_64,      133, 259, 188, 165, 321, 144,  99,   16 },
 #endif
 #ifdef AUDIT_ARCH_I386
-	{ AUDIT_ARCH_I386,         14, 297, 226,  21, 357, 156, 116 },
+	{ AUDIT_ARCH_I386,         14, 297, 226,  21, 357, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_AARCH64
-	{ AUDIT_ARCH_AARCH64,      -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_AARCH64,      -1,  33,   5,  40, 280, 119, 179,   29 },
 #endif
 #ifdef AUDIT_ARCH_ARM
-	{ AUDIT_ARCH_ARM,          14, 324, 226,  21, 386, 156, 116 },
+	{ AUDIT_ARCH_ARM,          14, 324, 226,  21, 386, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_ARMEB
-	{ AUDIT_ARCH_ARMEB,        14, 324, 226,  21, 386, 156, 116 },
+	{ AUDIT_ARCH_ARMEB,        14, 324, 226,  21, 386, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_S390
-	{ AUDIT_ARCH_S390,         14, 290, 224,  21, 351, 156, 116 },
+	{ AUDIT_ARCH_S390,         14, 290, 224,  21, 351, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_S390X
-	{ AUDIT_ARCH_S390X,        14, 290, 224,  21, 351, 156, 116 },
+	{ AUDIT_ARCH_S390X,        14, 290, 224,  21, 351, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_PPC
-	{ AUDIT_ARCH_PPC,          14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC,          14, 288, 209,  21, 361, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_PPC64
-	{ AUDIT_ARCH_PPC64,        14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC64,        14, 288, 209,  21, 361, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_PPC64LE
-	{ AUDIT_ARCH_PPC64LE,      14, 288, 209,  21, 361, 156, 116 },
+	{ AUDIT_ARCH_PPC64LE,      14, 288, 209,  21, 361, 156, 116,   54 },
 #endif
 #ifdef AUDIT_ARCH_RISCV64
-	{ AUDIT_ARCH_RISCV64,      -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_RISCV64,      -1,  33,   5,  40, 280, 119, 179,   29 },
 #endif
 #ifdef AUDIT_ARCH_SPARC
-	{ AUDIT_ARCH_SPARC,        14, 286, 169, 167, 349, 243, 214 },
+	{ AUDIT_ARCH_SPARC,        14, 286, 169, 167, 349, 243, 214,   54 },
 #endif
 #ifdef AUDIT_ARCH_SPARC64
-	{ AUDIT_ARCH_SPARC64,      14, 286, 169, 167, 349, 243, 214 },
+	{ AUDIT_ARCH_SPARC64,      14, 286, 169, 167, 349, 243, 214,   54 },
 #endif
 #ifdef AUDIT_ARCH_MIPS
-	{ AUDIT_ARCH_MIPS,         14, 290, 224,  21,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPS,         14, 290, 224,  21,  -1, 141, 4116, 4054 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL
-	{ AUDIT_ARCH_MIPSEL,       14, 290, 224,  21,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPSEL,       14, 290, 224,  21,  -1, 141, 4116, 4054 },
 #endif
 #ifdef AUDIT_ARCH_MIPS64
-	{ AUDIT_ARCH_MIPS64,      131, 249, 180, 160,  -1, 141, 5097 },
+	{ AUDIT_ARCH_MIPS64,      131, 249, 180, 160,  -1, 141, 5097, 5015 },
 #endif
 #ifdef AUDIT_ARCH_MIPS64N32
-	{ AUDIT_ARCH_MIPS64N32,   131, 253, 180, 160,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPS64N32,   131, 253, 180, 160,  -1, 141, 4116, 6015 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL64
-	{ AUDIT_ARCH_MIPSEL64,    131, 249, 180, 160,  -1, 141, 5097 },
+	{ AUDIT_ARCH_MIPSEL64,    131, 249, 180, 160,  -1, 141, 5097, 5015 },
 #endif
 #ifdef AUDIT_ARCH_MIPSEL64N32
-	{ AUDIT_ARCH_MIPSEL64N32, 131, 253, 180, 160,  -1, 141, 4116 },
+	{ AUDIT_ARCH_MIPSEL64N32, 131, 253, 180, 160,  -1, 141, 4116, 6015 },
 #endif
 #ifdef AUDIT_ARCH_LOONGARCH64
-	{ AUDIT_ARCH_LOONGARCH64, -1,  33,   5,  40, 280, 119, 179 },
+	{ AUDIT_ARCH_LOONGARCH64, -1,  33,   5,  40, 280, 119, 179,   29 },
 #endif
 };
 
@@ -210,6 +212,9 @@ static int seccomp_notify_get_syscall(struct seccomp_notif *req,
 
 		if (entry->nr_sysinfo == req->data.nr)
 			return INCUS_SECCOMP_NOTIFY_SYSINFO;
+
+		if (entry->nr_ioctl == req->data.nr)
+			return INCUS_SECCOMP_NOTIFY_IOCTL;
 
 		break;
 	}
@@ -461,6 +466,7 @@ import "C"
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -469,6 +475,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -501,6 +508,7 @@ const (
 	incusSeccompNotifyBpf               = C.INCUS_SECCOMP_NOTIFY_BPF
 	incusSeccompNotifySchedSetscheduler = C.INCUS_SECCOMP_NOTIFY_SCHED_SETSCHEDULER
 	incusSeccompNotifySysinfo           = C.INCUS_SECCOMP_NOTIFY_SYSINFO
+	incusSeccompNotifyIoctl             = C.INCUS_SECCOMP_NOTIFY_IOCTL
 )
 
 const seccompHeader = `2
@@ -535,6 +543,14 @@ const seccompNotifySchedSetscheduler = `sched_setscheduler notify
 `
 
 const seccompNotifySysinfo = `sysinfo notify
+`
+
+// BTRFS_IOC_SNAP_CREATE, BTRFS_IOC_SUBVOL_CREATE, BTRFS_IOC_SNAP_CREATE_V2 and BTRFS_IOC_SUBVOL_CREATE_V2,
+// masked to 32 bits as the kernel ignores the upper bits of the ioctl command.
+const seccompNotifyBtrfsSubvol = `ioctl notify [1,1342215169,SCMP_CMP_MASKED_EQ,4294967295]
+ioctl notify [1,1342215182,SCMP_CMP_MASKED_EQ,4294967295]
+ioctl notify [1,1342215191,SCMP_CMP_MASKED_EQ,4294967295]
+ioctl notify [1,1342215192,SCMP_CMP_MASKED_EQ,4294967295]
 `
 
 const seccompBlockNewMountAPI = `fsopen errno 38
@@ -632,6 +648,7 @@ type Instance interface {
 	DiskIdmap() (*idmap.Set, error)
 	IdmappedStorage(path string, fstype string) idmap.StorageType
 	InsertSeccompUnixDevice(prefix string, m deviceConfig.Device, pid int) error
+	UsesBtrfsSimpleQuota() bool
 }
 
 var seccompPath = internalUtil.VarPath("security", "seccomp")
@@ -639,6 +656,16 @@ var seccompPath = internalUtil.VarPath("security", "seccomp")
 // ProfilePath returns the seccomp path for the instance.
 func ProfilePath(c Instance) string {
 	return filepath.Join(seccompPath, project.Instance(c.Project().Name, c.Name()))
+}
+
+// ProfileInterceptsBtrfsSubvol returns whether the current profile of an instance intercepts btrfs subvolume creation.
+func ProfileInterceptsBtrfsSubvol(projectName string, instanceName string) bool {
+	content, err := os.ReadFile(filepath.Join(seccompPath, project.Instance(projectName, instanceName)))
+	if err != nil {
+		return false
+	}
+
+	return strings.Contains(string(content), seccompNotifyBtrfsSubvol)
 }
 
 // InstanceNeedsPolicy returns whether the instance needs a policy or not.
@@ -679,6 +706,10 @@ func InstanceNeedsPolicy(c Instance) bool {
 		}
 	}
 
+	if !c.IsPrivileged() && c.UsesBtrfsSimpleQuota() {
+		return true
+	}
+
 	// Check for boolean keys that default to true
 	value, ok := config["security.syscalls.deny_default"]
 	if !ok {
@@ -702,6 +733,11 @@ func InstanceNeedsIntercept(s *state.State, c Instance) (bool, error) {
 	// If nested, assume the host handles it
 	if s.OS.RunningInUserNS {
 		return false, nil
+	}
+
+	// Subvolumes on simple quota pools must be added to their volume's parent qgroup.
+	if c.UsesBtrfsSimpleQuota() {
+		return true, nil
 	}
 
 	config := c.ExpandedConfig()
@@ -750,6 +786,10 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 	// Full policy override
 	raw := config["raw.seccomp"]
 	if raw != "" {
+		if !c.IsPrivileged() && c.UsesBtrfsSimpleQuota() {
+			return "", errors.New(`"raw.seccomp" can't be used with storage pools using btrfs simple quotas`)
+		}
+
 		return raw, nil
 	}
 
@@ -813,6 +853,10 @@ func seccompGetPolicyContent(s *state.State, c Instance) (string, error) {
 
 		if util.IsTrue(config["security.syscalls.intercept.bpf"]) {
 			policy += seccompNotifyBpf
+		}
+
+		if c.UsesBtrfsSimpleQuota() {
+			policy += seccompNotifyBtrfsSubvol
 		}
 	}
 
@@ -1873,6 +1917,184 @@ func (srv *Server) HandleSysinfoSyscall(c Instance, siov *Iovec) int {
 	return 0
 }
 
+const (
+	btrfsIocSnapCreate       = 0x50009401
+	btrfsIocSnapCreateV2     = 0x50009417
+	btrfsIocSubvolCreateV2   = 0x50009418
+	btrfsSubvolRdonly        = 1 << 1
+	btrfsSubvolQgroupInherit = 1 << 2
+)
+
+// HandleBtrfsSubvolSyscall handles btrfs subvolume and snapshot creation, adding new subvolumes to the parent qgroup of their volume.
+func (srv *Server) HandleBtrfsSubvolSyscall(c Instance, siov *Iovec) int {
+	ctx := logger.Ctx{
+		"container":             c.Name(),
+		"project":               c.Project().Name,
+		"syscall_number":        siov.req.data.nr,
+		"audit_architecture":    siov.req.data.arch,
+		"seccomp_notify_id":     siov.req.id,
+		"seccomp_notify_flags":  siov.req.flags,
+		"seccomp_notify_pid":    siov.req.pid,
+		"seccomp_notify_fd":     siov.notifyFd,
+		"seccomp_notify_mem_fd": siov.memFd,
+	}
+
+	defer logger.Debug("Handling btrfs subvolume ioctl", ctx)
+
+	// The caller could change the arguments after inspection, so the request is never continued.
+	fail := func(reason string, err error, errno int) int {
+		ctx["syscall_handler_reason"] = reason
+		if err != nil {
+			ctx["err"] = err.Error()
+		}
+
+		return -errno
+	}
+
+	cmd := uint32(siov.req.data.args[1])
+	snapshot := cmd == btrfsIocSnapCreate || cmd == btrfsIocSnapCreateV2
+	v2 := cmd == btrfsIocSnapCreateV2 || cmd == btrfsIocSubvolCreateV2
+
+	// Both argument structures are 4096 bytes long and start with the snapshot source fd.
+	args := make([]byte, 4096)
+	_, err := unix.Pread(siov.memFd, args, int64(siov.req.data.args[2]))
+	if err != nil {
+		return fail("Failed to read arguments", err, int(C.EFAULT))
+	}
+
+	name := args[8:]
+	rdonly := false
+	if v2 {
+		flags := binary.NativeEndian.Uint64(args[16:24])
+		if flags&btrfsSubvolQgroupInherit != 0 {
+			return fail("Caller provided qgroup inheritance", nil, int(C.EPERM))
+		}
+
+		if flags&^uint64(btrfsSubvolRdonly) != 0 {
+			return fail("Unsupported flags", nil, int(C.EOPNOTSUPP))
+		}
+
+		rdonly = flags&btrfsSubvolRdonly != 0
+		name = args[56:]
+	}
+
+	// Like the kernel, ignore the last byte and stop at the first NUL.
+	name = name[:len(name)-1]
+	end := slices.Index(name, 0)
+	if end >= 0 {
+		name = name[:end]
+	}
+
+	if len(name) == 0 {
+		return fail("Empty name", nil, int(C.EINVAL))
+	}
+
+	pid := int(siov.req.pid)
+	pidFdNr, pidFd, err := MakePidFd(pid)
+	if err != nil {
+		return fail("Failed to open pidfd", err, int(C.EPERM))
+	}
+
+	defer logger.WarnOnError(pidFd.Close, "Failed to close pidfd")
+
+	dirFd, err := unix.PidfdGetfd(int(pidFd.Fd()), int(int32(siov.req.data.args[0])), 0)
+	if err != nil {
+		return fail("Failed to get target file descriptor", err, int(C.EBADF))
+	}
+
+	dirFile := os.NewFile(uintptr(dirFd), "dir")
+	defer logger.WarnOnError(dirFile.Close, "Failed to close target file descriptor")
+
+	files := []*os.File{pidFd, dirFile}
+	if snapshot {
+		srcFd, err := unix.PidfdGetfd(int(pidFd.Fd()), int(int32(binary.NativeEndian.Uint64(args[0:8]))), 0)
+		if err != nil {
+			return fail("Failed to get source file descriptor", err, int(C.EINVAL))
+		}
+
+		srcFile := os.NewFile(uintptr(srcFd), "src")
+		defer logger.WarnOnError(srcFile.Close, "Failed to close source file descriptor")
+
+		files = append(files, srcFile)
+	}
+
+	qgroupID, err := btrfsParentQGroup(dirFd)
+	if err != nil {
+		return fail("Failed to find parent qgroup", err, int(C.EPERM))
+	}
+
+	uid, gid, fsuid, fsgid, err := TaskIDs(pid)
+	if err != nil {
+		return fail("Failed to get task IDs", err, int(C.EPERM))
+	}
+
+	idmapset, err := c.CurrentIdmap()
+	if err != nil {
+		return fail("Failed to get idmap", err, int(C.EPERM))
+	}
+
+	nsuid, nsgid := idmapset.ShiftFromNS(uid, gid)
+	nsfsuid, nsfsgid := idmapset.ShiftFromNS(fsuid, fsgid)
+
+	_, stderr, err := subprocess.RunCommandSplit(
+		context.TODO(),
+		nil,
+		files,
+		localUtil.GetExecPath(),
+		"forksyscall",
+		"btrfs_subvol",
+		fmt.Sprintf("%d", pid),
+		fmt.Sprintf("%d", pidFdNr),
+		fmt.Sprintf("%d", nsuid),
+		fmt.Sprintf("%d", nsgid),
+		fmt.Sprintf("%d", nsfsuid),
+		fmt.Sprintf("%d", nsfsgid),
+		fmt.Sprintf("%t", snapshot),
+		fmt.Sprintf("%t", rdonly),
+		fmt.Sprintf("%d", qgroupID),
+		string(name),
+	)
+	if err != nil {
+		errno, err := strconv.Atoi(stderr)
+		if err != nil || errno == C.ENOANO {
+			return fail("Failed to create subvolume", err, int(C.EPERM))
+		}
+
+		return -errno
+	}
+
+	ctx["qgroup"] = qgroupID
+
+	return 0
+}
+
+// btrfsParentQGroup returns the parent qgroup of the volume holding the file descriptor, or 0 if there is none.
+func btrfsParentQGroup(fd int) (uint64, error) {
+	fsUUID, subvolID, err := linux.BtrfsSubvolume(fd)
+	if err != nil {
+		// Not on btrfs, the kernel rejects the request itself.
+		if errors.Is(err, unix.ENOTTY) {
+			return 0, nil
+		}
+
+		return 0, err
+	}
+
+	// Nested subvolumes sit inside their volume, so walk up until a subvolume with a parent qgroup.
+	for subvolID != 0 {
+		if util.PathExists(fmt.Sprintf("/sys/fs/btrfs/%s/qgroups/1_%d", fsUUID, subvolID)) {
+			return 1<<48 | subvolID, nil
+		}
+
+		subvolID, err = linux.BtrfsSubvolumeParent(fd, subvolID)
+		if err != nil {
+			return 0, err
+		}
+	}
+
+	return 0, nil
+}
+
 // MountArgs arguments for mount.
 type MountArgs struct {
 	source    string
@@ -2318,6 +2540,8 @@ func (srv *Server) handleSyscall(c Instance, siov *Iovec) int {
 		return srv.HandleSchedSetschedulerSyscall(c, siov)
 	case incusSeccompNotifySysinfo:
 		return srv.HandleSysinfoSyscall(c, siov)
+	case incusSeccompNotifyIoctl:
+		return srv.HandleBtrfsSubvolSyscall(c, siov)
 	}
 
 	return int(-C.EINVAL)
