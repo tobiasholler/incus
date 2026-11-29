@@ -23,11 +23,13 @@ import (
 	"github.com/lxc/incus/v7/internal/linux"
 	"github.com/lxc/incus/v7/internal/server/backup"
 	localUtil "github.com/lxc/incus/v7/internal/server/util"
+	"github.com/lxc/incus/v7/internal/version"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/ioprogress"
 	"github.com/lxc/incus/v7/shared/logger"
 	"github.com/lxc/incus/v7/shared/revert"
 	"github.com/lxc/incus/v7/shared/subprocess"
+	"github.com/lxc/incus/v7/shared/util"
 )
 
 // Errors.
@@ -35,6 +37,72 @@ var (
 	errBtrfsNoQuota  = errors.New("Quotas disabled on filesystem")
 	errBtrfsNoQGroup = errors.New("Unable to find quota group")
 )
+
+// btrfsSimpleQuotaSupported checks that the kernel and btrfs-progs support simple quotas.
+func btrfsSimpleQuotaSupported() error {
+	if !util.PathExists("/sys/fs/btrfs/features/simple_quota") {
+		return errors.New("The kernel doesn't support btrfs simple quotas (requires Linux 6.7 or later)")
+	}
+
+	ver, err := version.NewDottedVersion(btrfsVersion)
+	if err != nil {
+		return err
+	}
+
+	minVer, _ := version.NewDottedVersion("6.7")
+	if ver.Compare(minVer) < 0 {
+		return fmt.Errorf("btrfs-progs %s doesn't support simple quotas (requires 6.7 or later)", btrfsVersion)
+	}
+
+	return nil
+}
+
+// simpleQuota returns whether the pool uses simple quotas with a parent qgroup per volume.
+func (d *btrfs) simpleQuota() bool {
+	return d.config["btrfs.quota_mode"] == "simple"
+}
+
+// mkfsExtraArgs returns the mkfs arguments for the pool.
+func (d *btrfs) mkfsExtraArgs() string {
+	if d.simpleQuota() {
+		return strings.TrimSpace(d.config["btrfs.create_options"] + " -O squota")
+	}
+
+	return d.config["btrfs.create_options"]
+}
+
+// checkQuotaMode ensures the filesystem quota mode matches the pool configuration.
+// Containers on a simple quota filesystem can add subvolumes to any parent qgroup, so a pool sharing
+// such a filesystem without the matching configuration would leave them unprotected.
+func (d *btrfs) checkQuotaMode() error {
+	fd, err := unix.Open(GetPoolMountPath(d.name), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+
+	defer func() { _ = unix.Close(fd) }()
+
+	fsUUID, _, err := linux.BtrfsSubvolume(fd)
+	if err != nil {
+		return err
+	}
+
+	mode := "disabled"
+	content, err := os.ReadFile(fmt.Sprintf("/sys/fs/btrfs/%s/qgroups/mode", fsUUID))
+	if err == nil {
+		mode = strings.TrimSpace(string(content))
+	}
+
+	if d.simpleQuota() && mode != "squota" {
+		return fmt.Errorf(`Pool is configured for simple quotas but the filesystem uses %q (run "btrfs quota enable --simple" on it first)`, mode)
+	}
+
+	if !d.simpleQuota() && mode == "squota" {
+		return errors.New(`Filesystem uses simple quotas, the pool must have "btrfs.quota_mode" set to "simple"`)
+	}
+
+	return nil
+}
 
 // btrfsISOVolSuffix suffix used for iso content type volumes.
 const btrfsISOVolSuffix = ".iso"
@@ -243,6 +311,16 @@ func (d *btrfs) deleteSubvolume(rootPath string, recursion bool) error {
 		// Attempt (but don't fail on) to delete any qgroup on the subvolume.
 		qgroup, _, err := d.getQGroup(path)
 		if err == nil {
+			if d.simpleQuota() {
+				parent := btrfsQuotaGroup(qgroup)
+				members, _ := d.getQGroupMembers(path, parent)
+				for _, member := range members {
+					_, _ = subprocess.RunCommand("btrfs", "qgroup", "remove", "--no-rescan", member, parent, path)
+				}
+
+				_, _ = subprocess.RunCommand("btrfs", "qgroup", "destroy", parent, path)
+			}
+
 			_, _ = subprocess.RunCommand("btrfs", "qgroup", "destroy", qgroup, path)
 		}
 
@@ -344,6 +422,153 @@ func (d *btrfs) getQGroup(path string) (string, int64, error) {
 	}
 
 	return qgroup, usage, nil
+}
+
+// btrfsQuotaGroup returns the parent qgroup of a simple quota volume from the volume's own qgroup.
+func btrfsQuotaGroup(qgroup string) string {
+	return "1/" + strings.TrimPrefix(qgroup, "0/")
+}
+
+// getQGroupValue reads a value of a qgroup on the filesystem holding path from sysfs.
+func (d *btrfs) getQGroupValue(path string, qgroup string, name string) (uint64, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return 0, err
+	}
+
+	defer func() { _ = unix.Close(fd) }()
+
+	fsUUID, _, err := linux.BtrfsSubvolume(fd)
+	if err != nil {
+		return 0, err
+	}
+
+	content, err := os.ReadFile(fmt.Sprintf("/sys/fs/btrfs/%s/qgroups/%s/%s", fsUUID, strings.ReplaceAll(qgroup, "/", "_"), name))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, errBtrfsNoQGroup
+		}
+
+		return 0, err
+	}
+
+	return strconv.ParseUint(strings.TrimSpace(string(content)), 10, 64)
+}
+
+// getQGroupMembers returns the qgroups which are members of a parent qgroup.
+func (d *btrfs) getQGroupMembers(path string, parent string) ([]string, error) {
+	output, err := subprocess.RunCommand("btrfs", "qgroup", "show", "-c", "--raw", path)
+	if err != nil {
+		return nil, err
+	}
+
+	for line := range strings.SplitSeq(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 4 && fields[0] == parent && fields[3] != "-" {
+			return strings.Split(fields[3], ","), nil
+		}
+	}
+
+	return nil, nil
+}
+
+// assignQGroup adds a qgroup or subvolume to a parent qgroup, ignoring existing relations.
+func (d *btrfs) assignQGroup(src string, parent string, path string) error {
+	_, err := subprocess.RunCommand("btrfs", "qgroup", "assign", "--no-rescan", src, parent, path)
+	if err != nil && !strings.Contains(err.Error(), "exists") {
+		return err
+	}
+
+	return nil
+}
+
+// setQuotaGroup creates the parent qgroup of a simple quota volume and adds the volume and its nested subvolumes to it.
+func (d *btrfs) setQuotaGroup(volPath string, qgroup string) (string, error) {
+	parent := btrfsQuotaGroup(qgroup)
+
+	_, err := d.getQGroupValue(volPath, parent, "referenced")
+	if errors.Is(err, errBtrfsNoQGroup) {
+		_, err = subprocess.RunCommand("btrfs", "qgroup", "create", parent, volPath)
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	subvols, err := d.getSubvolumes(volPath)
+	if err != nil {
+		return "", err
+	}
+
+	members := []string{volPath}
+	for _, subvol := range subvols {
+		members = append(members, filepath.Join(volPath, subvol))
+	}
+
+	for _, member := range members {
+		err = d.assignQGroup(member, parent, volPath)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	return parent, nil
+}
+
+// restoreQuotaGroup moves the simple quota of a volume being replaced by a restored snapshot to the new volume.
+func (d *btrfs) restoreQuotaGroup(oldPath string, newPath string) error {
+	oldQGroup, _, err := d.getQGroup(oldPath)
+	if err != nil {
+		return err
+	}
+
+	oldParent := btrfsQuotaGroup(oldQGroup)
+
+	limit, err := d.getQGroupValue(oldPath, oldParent, "max_referenced")
+	if err != nil {
+		if errors.Is(err, errBtrfsNoQGroup) {
+			return nil
+		}
+
+		return err
+	}
+
+	// Members include deleted subvolumes which still own data.
+	members, err := d.getQGroupMembers(oldPath, oldParent)
+	if err != nil {
+		return err
+	}
+
+	newQGroup, _, err := d.getQGroup(newPath)
+	if err != nil {
+		return err
+	}
+
+	newParent, err := d.setQuotaGroup(newPath, newQGroup)
+	if err != nil {
+		return err
+	}
+
+	for _, member := range members {
+		err = d.assignQGroup(member, newParent, newPath)
+		if err != nil {
+			return err
+		}
+	}
+
+	if limit > 0 {
+		_, err = subprocess.RunCommand("btrfs", "qgroup", "limit", strconv.FormatUint(limit, 10), newParent, newPath)
+		if err != nil {
+			return err
+		}
+
+		_, err = subprocess.RunCommand("btrfs", "qgroup", "limit", "none", newQGroup, newPath)
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func (d *btrfs) sendSubvolume(path string, parent string, conn io.ReadWriteCloser, tracker *ioprogress.ProgressTracker) error {

@@ -149,7 +149,7 @@ func (d *btrfs) Create() error {
 		reverter.Add(func() { _ = os.Remove(d.config["source"]) })
 
 		// Format the file.
-		_, err = makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.config["btrfs.create_options"]})
+		_, err = makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.mkfsExtraArgs()})
 		if err != nil {
 			return fmt.Errorf("Failed to format sparse file: %w", err)
 		}
@@ -165,7 +165,7 @@ func (d *btrfs) Create() error {
 		}
 
 		// Format the block device.
-		_, err := makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.config["btrfs.create_options"]})
+		_, err := makeFSType(d.config["source"], "btrfs", &mkfsOptions{Label: d.name, ExtraArgs: d.mkfsExtraArgs()})
 		if err != nil {
 			return fmt.Errorf("Failed to format block device: %w", err)
 		}
@@ -352,9 +352,34 @@ func (d *btrfs) Validate(config map[string]string) error {
 		//  default: -
 		//  shortdesc: Additional options to pass to `mkfs.btrfs` when creating the pool
 		"btrfs.create_options": validate.IsAny,
+
+		// gendoc:generate(entity=storage_btrfs, group=common, key=btrfs.quota_mode)
+		//
+		// ---
+		//  type: string
+		//  scope: global
+		//  default: `qgroup`
+		//  shortdesc: Quota accounting mode (`qgroup` or `simple`), can only be set when creating the pool
+		"btrfs.quota_mode": validate.Optional(validate.IsOneOf("qgroup", "simple")),
 	}
 
-	return d.validatePool(config, rules, d.commonVolumeRules())
+	err := d.validatePool(config, rules, d.commonVolumeRules())
+	if err != nil {
+		return err
+	}
+
+	if config["btrfs.quota_mode"] == "simple" {
+		if d.state.OS.RunningInUserNS {
+			return errors.New("Simple quotas aren't supported when running inside a container")
+		}
+
+		err = btrfsSimpleQuotaSupported()
+		if err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // Update applies any driver changes required from a configuration change.
@@ -425,6 +450,24 @@ func (d *btrfs) Update(changedConfig map[string]string) error {
 
 // Mount mounts the storage pool.
 func (d *btrfs) Mount() (bool, error) {
+	ourMount, err := d.mount()
+	if err != nil {
+		return false, err
+	}
+
+	err = d.checkQuotaMode()
+	if err != nil {
+		if ourMount {
+			_, _ = d.Unmount()
+		}
+
+		return false, err
+	}
+
+	return ourMount, nil
+}
+
+func (d *btrfs) mount() (bool, error) {
 	// Check if already mounted.
 	if linux.IsMountPoint(GetPoolMountPath(d.name)) {
 		return false, nil

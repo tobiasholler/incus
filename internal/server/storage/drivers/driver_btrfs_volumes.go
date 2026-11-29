@@ -1253,13 +1253,21 @@ func (d *btrfs) UpdateVolume(vol Volume, changedConfig map[string]string) error 
 // GetVolumeUsage returns the disk space used by the volume.
 func (d *btrfs) GetVolumeUsage(vol Volume) (int64, error) {
 	// Attempt to get the qgroup information.
-	_, usage, err := d.getQGroup(vol.MountPath())
+	qgroup, usage, err := d.getQGroup(vol.MountPath())
 	if err != nil {
 		if errors.Is(err, errBtrfsNoQuota) {
 			return -1, ErrNotSupported
 		}
 
 		return -1, err
+	}
+
+	// Simple quota volumes are accounted on their parent qgroup, including nested subvolumes.
+	if d.simpleQuota() {
+		groupUsage, err := d.getQGroupValue(vol.MountPath(), btrfsQuotaGroup(qgroup), "referenced")
+		if err == nil {
+			return int64(groupUsage), nil
+		}
 	}
 
 	return usage, nil
@@ -1321,7 +1329,7 @@ func (d *btrfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, 
 	qgroup, _, err := d.getQGroup(volPath)
 	if err != nil && !d.state.OS.RunningInUserNS {
 		// If quotas are disabled, attempt to enable them.
-		if errors.Is(err, errBtrfsNoQuota) {
+		if errors.Is(err, errBtrfsNoQuota) && !d.simpleQuota() {
 			if sizeBytes <= 0 {
 				// Nothing to do if the quota is being removed and we don't currently have quota.
 				return nil
@@ -1379,6 +1387,25 @@ func (d *btrfs) SetVolumeQuota(vol Volume, size string, allowUnsafeResize bool, 
 
 		if err != nil {
 			return err
+		}
+	}
+
+	// Simple quota volumes carry their limit on a parent qgroup which also holds nested subvolumes.
+	// Volumes without a size only get one once a size is set, picking up existing nested subvolumes then.
+	if d.simpleQuota() && qgroup != "" {
+		_, err = d.getQGroupValue(volPath, btrfsQuotaGroup(qgroup), "referenced")
+		if sizeBytes > 0 || err == nil {
+			parent, err := d.setQuotaGroup(volPath, qgroup)
+			if err != nil {
+				return err
+			}
+
+			_, err = subprocess.RunCommand("btrfs", "qgroup", "limit", "none", qgroup, volPath)
+			if err != nil {
+				return err
+			}
+
+			qgroup = parent
 		}
 	}
 
@@ -2284,6 +2311,14 @@ func (d *btrfs) RestoreVolume(vol Volume, snapshotName string, op *operations.Op
 			if err != nil {
 				return err
 			}
+		}
+	}
+
+	// Carry the simple quota over as the old subvolumes keep owning the data shared with the snapshot.
+	if d.simpleQuota() {
+		err = d.restoreQuotaGroup(backupSubvolume, target)
+		if err != nil {
+			return err
 		}
 	}
 
